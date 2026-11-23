@@ -134,3 +134,10 @@ def test_settings_validation(tmp_path):
     settings.update({"cli": "codex", "efforts": {"codex": "low"}, "mk_url": "http://host:8000/"})
     reloaded = Settings(tmp_path / "s.json")
     assert reloaded.get("cli") == "codex" and reloaded.effort() == "low" and reloaded.get("mk_url") == "http://host:8000"
+
+
+def test_cli_does_not_inherit_the_agent_session_it_was_started_from():
+    plain = {"PATH": "x", "ANTHROPIC_BASE_URL": "http://proxy", "ANTHROPIC_API_KEY": "k"}
+    assert clis.cli_env(plain) == plain, "세션 밖에서는 작업자가 설정한 값을 그대로 둔다"
+    inside = {**plain, "CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "s", "CLAUDE_AGENT_SDK_VERSION": "v"}
+    assert clis.cli_env(inside) == {"PATH": "x", "ANTHROPIC_API_KEY": "k"}

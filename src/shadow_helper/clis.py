@@ -158,6 +158,61 @@ def _extract(cli: str, stdout: str, out_file: Path | None) -> str:
     return stdout.strip()
 
 
+def _kill_tree(process: subprocess.Popen) -> None:
+    """프로세스와 그 자식까지 끝낸다. npm이 설치한 CLI는 .cmd → node로 이어져, 부모만 끝내면 node가 남는다."""
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/T", "/F", "/PID", str(process.pid)],
+            capture_output=True,
+            creationflags=_creation_flags(),
+            check=False,
+        )
+    else:
+        process.kill()
+
+
+HOST_SESSION_PREFIXES = ("CLAUDE_CODE_", "CLAUDE_AGENT_SDK_", "CLAUDE_PREVIEW_")
+HOST_SESSION_NAMES = ("CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", "ANTHROPIC_BASE_URL")
+
+
+def cli_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    """CLI에 넘길 환경 변수.
+
+    이 앱이 에이전트 세션 안에서 켜졌으면(MCP 어댑터가 자동으로 켠 경우) 그 세션의 내부 변수가 딸려 온다.
+    그대로 넘기면 작업자 PC의 CLI가 자기 로그인 대신 그 세션의 연결 정보를 써서 인증에 실패한다.
+    세션 안일 때만 그 변수들을 뺀다. 작업자가 직접 설정한 값(API 키 등)은 건드리지 않는다.
+    """
+    env = dict(os.environ if env is None else env)
+    if "CLAUDECODE" not in env and "CLAUDE_CODE_ENTRYPOINT" not in env:
+        return env
+    return {k: v for k, v in env.items() if k not in HOST_SESSION_NAMES and not k.startswith(HOST_SESSION_PREFIXES)}
+
+
+def _run_process(cmd: list[str], prompt: str, cwd: Path | None, timeout_s: int) -> subprocess.CompletedProcess:
+    process = subprocess.Popen(
+        cmd,
+        env=cli_env(),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        cwd=str(cwd) if cwd else None,
+        creationflags=_creation_flags(),
+    )
+    try:
+        out, err = process.communicate(prompt, timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        _kill_tree(process)
+        try:
+            process.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+        raise
+    return subprocess.CompletedProcess(cmd, process.returncode, out, err)
+
+
 def run(
     cli: str,
     prompt: str,
@@ -179,17 +234,7 @@ def run(
     cmd = build_command(cli, path=path, model=model, effort=effort, read_dirs=read_dirs, out_file=out_file)
     started = time.monotonic()
     try:
-        done = subprocess.run(
-            cmd,
-            input=prompt,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            cwd=str(cwd) if cwd else None,
-            timeout=timeout_s,
-            creationflags=_creation_flags(),
-        )
+        done = _run_process(cmd, prompt, cwd, timeout_s)
         elapsed = time.monotonic() - started
         if done.returncode != 0 and not (done.stdout or "").strip():
             tail = (done.stderr or "").strip()[-600:]
@@ -200,7 +245,7 @@ def run(
             raise CliError(f"{NAMES[cli]}가 빈 결과를 반환했습니다. {tail}")
         return RunResult(text=text, elapsed_s=round(elapsed, 1), command=cmd)
     except subprocess.TimeoutExpired as error:
-        raise CliError(f"{NAMES[cli]}가 {timeout_s}초 안에 끝나지 않았습니다.") from error
+        raise CliError(f"{NAMES[cli]}가 {timeout_s}초 안에 끝나지 않았습니다. 터미널에서 `{cli}`를 한 번 실행해 로그인 상태를 확인해 주세요.") from error
     finally:
         if tmp_dir:
             tmp_dir.cleanup()
