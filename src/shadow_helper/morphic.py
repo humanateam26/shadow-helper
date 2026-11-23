@@ -315,10 +315,18 @@ class Morphic:
         arguments: dict[str, Any] = {"limit": min(max(limit, 1), 50)}
         if query.strip():
             arguments["name_contains"] = query.strip()
-        data = await self.call("list_projects", arguments)
+        # 한 번에 50개까지만 준다. 조직의 프로젝트가 그보다 많으면 본인 것이 목록에서 빠질 수 있어 이어서 읽는다.
+        rows: list[dict[str, Any]] = []
+        for _ in range(6):
+            data = await self.call("list_projects", arguments)
+            rows.extend(_first_list(data, "projects"))
+            cursor = data.get("next_cursor") if isinstance(data, dict) else None
+            if not cursor or len(rows) >= limit * 6:
+                break
+            arguments = {**arguments, "cursor": cursor}
         return [
             {"id": p["id"], "name": p.get("name", ""), "status": p.get("status"), "updated_at": p.get("updated_at")}
-            for p in _first_list(data, "projects")
+            for p in rows
         ]
 
     async def upload(self, path: Path, name: str, project_id: str) -> dict[str, Any]:
