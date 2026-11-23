@@ -680,8 +680,8 @@ function renderSettings() {
   put('set-conn', `<div class="page"><section class="panel" aria-label="연결">
     <header><h2>연결</h2><span class="muted small">사내망 서비스 주소와 작업 폴더</span><button class="btn sm grow" data-act="conn-refresh">연결 다시 확인</button></header>
     <div class="cols">
-      <div class="field"><label for="mk-url">master-keyframe 주소</label><input type="url" id="mk-url" data-change="setting" data-key="mk_url" value="${esc(st.mk_url)}" placeholder="http://192.168.0.10:8000">${line(conn.master_keyframe)}</div>
-      <div class="field"><label for="d3d-url">depth-your-3d 주소</label><input type="url" id="d3d-url" data-change="setting" data-key="d3d_url" value="${esc(st.d3d_url)}" placeholder="http://192.168.0.20:8188">${line(conn.depth_your_3d)}</div>
+      <div class="field"><label for="mk-url">master-keyframe 주소</label><input type="url" id="mk-url" data-change="setting" data-key="mk_url" value="${esc(st.mk_url)}" placeholder="http://서버주소:5173">${line(conn.master_keyframe)}</div>
+      <div class="field"><label for="d3d-url">depth-your-3d 주소</label><input type="url" id="d3d-url" data-change="setting" data-key="d3d_url" value="${esc(st.d3d_url)}" placeholder="http://서버주소:8003">${line(conn.depth_your_3d)}</div>
       <div class="field"><label for="work-dir">작업 폴더 (기록과 영상이 쌓이는 곳)</label><input type="text" id="work-dir" data-change="setting" data-key="work_dir" value="${esc(st.work_dir)}" placeholder="${esc(conn.work_dir.path)}">${line({ ok: conn.work_dir.ok, message: `${conn.work_dir.path} · ${conn.work_dir.message}` })}</div>
     </div></section></div>`);
 }

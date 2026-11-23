@@ -141,3 +141,26 @@ def test_cli_does_not_inherit_the_agent_session_it_was_started_from():
     assert clis.cli_env(plain) == plain, "세션 밖에서는 작업자가 설정한 값을 그대로 둔다"
     inside = {**plain, "CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "s", "CLAUDE_AGENT_SDK_VERSION": "v"}
     assert clis.cli_env(inside) == {"PATH": "x", "ANTHROPIC_API_KEY": "k"}
+
+
+async def test_master_keyframe_reached_through_its_screen_port():
+    """사내 서버는 화면 주소(5173)로 알려져 있다. 그 포트는 /api만 백엔드로 넘기고 나머지는 화면 HTML을 준다."""
+    import httpx
+
+    def frontend(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/api/"):
+            return httpx.Response(200, json=[{"code": "S17"}])
+        return httpx.Response(200, text="<!doctype html><div id=root></div>", headers={"content-type": "text/html"})
+
+    client = mk.MkClient("http://server:5173", transport=httpx.MockTransport(frontend))
+    assert (await client.health())["status"] == "ok"
+    assert await client.scenes() == [{"code": "S17"}]
+    await client.aclose()
+
+    def not_mk(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="<html>다른 서비스</html>", headers={"content-type": "text/html"})
+
+    wrong = mk.MkClient("http://server:9999", transport=httpx.MockTransport(not_mk))
+    with pytest.raises(mk.MkError, match="주소와 포트"):
+        await wrong.health()
+    await wrong.aclose()

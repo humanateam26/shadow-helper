@@ -86,7 +86,10 @@ class MkClient:
             raise MkError(f"master-keyframe에 없는 항목입니다: {path}")
         if response.status_code >= 400:
             raise MkError(f"master-keyframe 오류 {response.status_code}: {response.text[:200]}")
-        return response.json()
+        try:
+            return response.json()
+        except ValueError:
+            raise MkError(f"master-keyframe API의 응답이 아닙니다 ({self.base_url}{path}). 주소와 포트를 확인해 주세요.") from None
 
     async def _bytes(self, path: str, **params: Any) -> tuple[bytes, str]:
         try:
@@ -98,7 +101,16 @@ class MkClient:
         return response.content, response.headers.get("content-type", "application/octet-stream").split(";")[0]
 
     async def health(self) -> dict[str, Any]:
-        return await self._json("/health")
+        """서버가 살아 있는지 본다.
+
+        사내 서버는 화면 주소(포트 5173)로 알려져 있는데, 그 포트는 /api만 백엔드로 넘기고
+        /health에는 화면 HTML을 돌려준다. 그럴 때는 실제로 쓰는 /api 경로로 확인한다.
+        """
+        try:
+            return await self._json("/health")
+        except MkError:
+            await self._json("/api/v1/scenes")
+            return {"status": "ok"}
 
     async def scenes(self) -> list[dict[str, Any]]:
         return await self._json("/api/v1/scenes")
