@@ -254,13 +254,15 @@ function renderBoard() {
         <a class="btn" href="#/reel/${enc(d.code)}">이어보기 · 내보내기</a></div>
       ${notice}
       <div class="filters" role="group" aria-label="상태로 걸러 보기">${filters}</div>
-      ${shown.length ? `<div class="cards">${cards}</div>` : '<p class="empty">이 상태에 해당하는 컷이 없습니다.</p>'}`;
+      ${shown.length ? `<div class="cards">${cards}</div>`
+        : cuts.length ? '<p class="empty">이 상태에 해당하는 컷이 없습니다.</p>'
+        : '<p class="empty">이 씬에는 아직 컷이 없습니다. master-keyframe에 없는 씬 코드라면 왼쪽에서 컷 번호까지 넣어 바로 열 수 있습니다.</p>'}`;
   }
   put('board', `<div class="board">
     <aside><div class="row" style="justify-content:space-between;padding:0 8px"><h3>씬</h3><span class="dim">master-keyframe 기준</span></div>
       <div class="stack tight">${sceneList || '<p class="dim" style="padding:0 8px">없음</p>'}</div>
-      <form class="sub" data-submit="open-cut"><span class="label">씬·컷 번호로 바로 열기</span>
-        <div class="row"><input type="text" name="scene" aria-label="씬 코드" placeholder="S17" class="w-s" required><input type="number" name="cut" aria-label="컷 번호" placeholder="3" min="1" class="w-s" required></div>
+      <form class="sub" data-submit="open-cut"><span class="label">씬 또는 컷 바로 열기</span>
+        <div class="row"><input type="text" name="scene" aria-label="씬 코드" placeholder="S17" class="w-s" required><input type="number" name="cut" aria-label="컷 번호 (비우면 씬 보드)" placeholder="컷 (선택)" min="1" class="w-s"></div>
         <button class="btn sm">열기</button></form>
     </aside>
     <div class="main">${main}</div></div>`);
@@ -936,7 +938,11 @@ const changes = {
 };
 
 const submits = {
-  'open-cut': (form) => { location.hash = `#/cut/${enc(form.scene.value.trim().toUpperCase())}/${Number(form.cut.value)}`; },
+  'open-cut': (form) => {
+    // 컷 번호를 비우면 그 씬의 보드를 연다.
+    const scene = enc(form.scene.value.trim().toUpperCase());
+    location.hash = form.cut.value ? `#/cut/${scene}/${Number(form.cut.value)}` : `#/scene/${scene}`;
+  },
   'add-file': async (form) => {
     const body = new FormData(form);
     for (const key of ['shot', 'character_id']) if (!body.get(key)) body.delete(key);
