@@ -171,6 +171,15 @@ input[type="checkbox"], input[type="radio"] { width: 18px; height: 18px; accent-
 .check { display: inline-flex; align-items: center; gap: 8px; min-height: 32px; cursor: pointer; font-size: 13px; color: var(--text); font-weight: 400; }
 .versions { display: flex; flex-wrap: wrap; gap: 6px; }
 
+/* 씬 이어보기 */
+.reel-player { max-height: 62vh; margin: 0 auto; width: 100%; }
+.strip { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
+.frame { display: flex; flex-direction: column; padding: 0; text-align: left; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--ground); color: var(--text); cursor: pointer; text-decoration: none; }
+.frame:hover { border-color: #4a4f57; color: var(--text); }
+.frame[aria-pressed="true"] { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.frame .cap { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; padding: 6px 8px; font-size: 13px; }
+.frame.gap .thumb { background: none; border-bottom: 1px dashed var(--line); }
+
 /* 표 */
 .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
 .stat { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }

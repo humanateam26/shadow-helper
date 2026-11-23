@@ -28,6 +28,7 @@ BASE = f"http://127.0.0.1:{PORT}"
 
 INSTRUCTIONS = """SHADOW Helper: Seedance 2.5 2D 애니메이션 작업(자료 → 전처리 → 프롬프트 → 생성 → 채택)을 컷 단위로 진행한다.
 순서: status → list_cuts → fetch_materials → prep(업스케일·블록아웃) → wait → 프롬프트 초안 → estimate → generate → wait → review_take.
+씬의 채택본을 편집 프로그램으로 넘길 때는 export_scene.
 프롬프트 초안은 두 가지 중 하나로 만든다. (1) get_brief로 스킬 파일 경로와 요청문을 받아 직접 스킬을 읽고 쓴 뒤 save_draft, (2) draft_with_cli로 작업자 PC의 CLI에 맡긴다.
 수정 요청도 같다: 고친 프롬프트를 save_draft(instruction=요청 내용)로 저장하면 새 버전이 되고 앱에서 바뀐 부분이 보인다.
 generate는 조직 크레딧을 쓴다. estimate의 total을 사용자에게 보여 주고 명확한 동의를 받은 뒤에만 호출한다.
@@ -351,6 +352,23 @@ async def review_take(scene: str, cut: int, take: str, pick: bool | None = None,
 
 
 @mcp.tool(structured_output=False)
+async def export_scene(scene: str, joined: bool = False, include_unpicked: bool = False) -> str:
+    """씬의 채택본을 컷 순서대로 한 폴더(<작업 폴더>/exports/<씬>)에 <씬>_C##.mp4로 모은다. 프리미어·캡컷에 그대로 끌어다 놓는 용도.
+    이름이 고정이라 채택을 바꾸고 다시 부르면 같은 파일이 바뀐다. joined=true면 한 파일로 이은 확인용 영상(<씬>_joined.mp4)도 만든다(ffmpeg 필요).
+    include_unpicked=true면 채택 전인 컷은 최신 테이크를 넣는다. 크레딧은 쓰지 않는다."""
+    data = await _call("POST", f"/api/scenes/{scene}/export", body={"joined": joined, "include_unpicked": include_unpicked})
+    return _out(
+        {
+            "folder": data["folder"],
+            "files": [f"{f['name']} ({f['take']}{'' if f['picked'] else ', 채택 전'})" for f in data["files"]],
+            "skipped_cuts": data["skipped"],
+            "joined": data["joined"],
+            "join_error": data["join_error"],
+        }
+    )
+
+
+@mcp.tool(structured_output=False)
 async def get_log(day: str = "", scene: str = "", status: str = "", query: str = "") -> str:
     """생성 기록과 크레딧 합계. day: YYYY-MM-DD, status: picked | done | failed | running, query: 프롬프트 검색어."""
     data = await _call("GET", "/api/log", params={"day": day, "scene": scene, "status": status, "query": query})
@@ -380,11 +398,13 @@ async def morphic_projects(query: str = "") -> str:
 
 @mcp.tool(structured_output=False)
 async def open_app(scene: str = "", cut: int | None = None, page: str = "") -> str:
-    """작업자 브라우저에 앱 화면을 연다. scene과 cut을 주면 그 컷, page는 log | settings."""
+    """작업자 브라우저에 앱 화면을 연다. scene과 cut을 주면 그 컷, page는 log | settings | reel(scene의 컷을 이어 보는 화면)."""
     await (await _client()).aclose()
     target = BASE + "/"
     if page in ("log", "settings"):
         target += f"#/{page}"
+    elif page == "reel" and scene:
+        target += f"#/reel/{scene}"
     elif scene and cut is not None:
         target += f"#/cut/{scene}/{cut}"
     elif scene:

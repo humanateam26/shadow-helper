@@ -1021,6 +1021,132 @@ class Service:
         self.store.mutate(scene, cut, apply)
         return self.cut(scene, cut)
 
+    # 씬 이어보기, 내보내기 ----------------------------------------------------
+    def _reel_take(self, record: dict[str, Any], *, include_unpicked: bool = True) -> dict[str, Any] | None:
+        """이 컷에서 이어 볼 테이크: 채택본, 없으면 완료된 것 가운데 가장 최근."""
+        done = [t for t in record["takes"] if t["status"] == "done" and t.get("file")]
+        picked = next((t for t in done if t["id"] == record.get("picked")), None)
+        if picked or not include_unpicked:
+            return picked
+        return done[-1] if done else None
+
+    def export_dir(self, scene: str) -> Path:
+        return Path(self.settings.get("work_dir")) / "exports" / paths.safe_name(scene)
+
+    def reel(self, scene: str) -> dict[str, Any]:
+        """씬의 컷을 순서대로 이어 볼 목록. 컷마다 지금 보여 줄 테이크와 바꿔 끼워 볼 수 있는 테이크를 준다."""
+        cuts = []
+        total = 0.0
+        for record in self.store.list_cuts(scene):
+            label = record["label"]
+            shown = self._reel_take(record)
+            takes = [
+                {
+                    "id": t["id"],
+                    "url": _file_url(scene, label, t["file"]),
+                    "seconds": (t.get("meta") or {}).get("duration") or t.get("seconds"),
+                    "resolution": t.get("resolution"),
+                    "memo": t.get("memo") or "",
+                    "picked": t["id"] == record.get("picked"),
+                }
+                for t in record["takes"]
+                if t["status"] == "done" and t.get("file")
+            ]
+            if shown:
+                total += float(next(t for t in takes if t["id"] == shown["id"])["seconds"] or 0)
+            cuts.append(
+                {
+                    "cut": record["cut"],
+                    "label": label,
+                    "title": record.get("title") or "",
+                    "picked": record.get("picked"),
+                    "take": shown["id"] if shown else None,
+                    "takes": takes,
+                    "running": any(t["status"] in RUNNING for t in record["takes"]),
+                }
+            )
+        folder = self.export_dir(scene)
+        return {
+            "scene": scene,
+            "cuts": cuts,
+            "playable": sum(1 for c in cuts if c["take"]),
+            "picked": sum(1 for c in cuts if c["picked"]),
+            "seconds": round(total, 1),
+            "export_folder": str(folder),
+            "exported": folder.is_dir() and any(folder.glob("*.mp4")),
+        }
+
+    def export_scene(self, scene: str, *, joined: bool = False, include_unpicked: bool = False) -> dict[str, Any]:
+        """채택본을 컷 순서대로 한 폴더에 모은다. 편집 프로그램에 그대로 끌어다 놓을 수 있게 이름을 <씬>_C##.mp4로 고정한다.
+
+        이름이 고정이라 채택을 바꾸고 다시 내보내면 같은 파일이 바뀌고, 편집 프로그램의 프로젝트도 따라 바뀐다.
+        """
+        prefix = paths.safe_name(scene)
+        folder = self.export_dir(scene)
+        files: list[dict[str, Any]] = []
+        sources: list[Path] = []
+        skipped: list[str] = []
+        for record in self.store.list_cuts(scene):
+            take = self._reel_take(record, include_unpicked=include_unpicked)
+            source = self.store.resolve(scene, record["label"], take["file"]) if take else None
+            if source is None or not source.is_file():
+                skipped.append(record["label"])
+                continue
+            sources.append(source)
+            files.append(
+                {
+                    "cut": record["label"],
+                    "take": take["id"],
+                    "picked": take["id"] == record.get("picked"),
+                    "name": f"{prefix}_{record['label']}{source.suffix.lower()}",
+                }
+            )
+        if not files:
+            hint = "" if include_unpicked else " 채택 전인 컷도 넣으려면 '채택 안 된 컷은 최신 테이크로'를 켜 주세요."
+            raise ServiceError(f"{scene}에 내보낼 영상이 없습니다. 먼저 테이크를 채택해 주세요.{hint}", 409, skipped=skipped)
+
+        folder.mkdir(parents=True, exist_ok=True)
+        wanted = {item["name"] for item in files}
+        removed = []
+        for old in folder.iterdir():
+            # 이 기능이 만든 컷 파일만 정리한다. 작업자가 넣어 둔 다른 파일은 건드리지 않는다.
+            if old.is_file() and old.name not in wanted and old.name.startswith(f"{prefix}_C") and old.stem[len(prefix) + 2 :].isdigit():
+                old.unlink()
+                removed.append(old.name)
+        for item, source in zip(files, sources):
+            target = folder / item["name"]
+            stat = source.stat()
+            if not target.exists() or (target.stat().st_size, int(target.stat().st_mtime)) != (stat.st_size, int(stat.st_mtime)):
+                shutil.copy2(source, target)
+            item["path"] = str(target)
+
+        result: dict[str, Any] = {
+            "scene": scene,
+            "folder": str(folder),
+            "files": files,
+            "skipped": skipped,
+            "removed": removed,
+            "joined": None,
+            "join_error": None,
+        }
+        joined_file = folder / f"{prefix}_joined.mp4"
+        if joined:
+            try:
+                media.join([Path(item["path"]) for item in files], joined_file)
+                result["joined"] = str(joined_file)
+            except media.JoinError as error:
+                result["join_error"] = str(error)
+        elif joined_file.exists():
+            # 컷 구성이 바뀌었을 수 있으니 예전에 이어 붙인 파일을 남겨 두지 않는다.
+            joined_file.unlink()
+            removed.append(joined_file.name)
+        lines = [f"{scene} 내보내기 {now_iso()}", ""]
+        lines += [f"{item['name']}\t{item['take']}\t{'채택' if item['picked'] else '채택 전(최신 테이크)'}" for item in files]
+        if skipped:
+            lines += ["", "빠진 컷: " + ", ".join(skipped)]
+        (folder / f"{prefix}_목록.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return result
+
     # 전체 기록 ---------------------------------------------------------------
     def log(self, *, day: str | None = None, scene: str | None = None, status: str | None = None, query: str = "") -> dict[str, Any]:
         rows = []

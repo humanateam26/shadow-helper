@@ -108,3 +108,92 @@ def info(path: Path) -> dict[str, Any]:
     if suffix in VIDEO_EXT:
         meta.update(_ffprobe(path))
     return meta
+
+
+# 이어 붙이기 ------------------------------------------------------------------
+class JoinError(RuntimeError):
+    pass
+
+
+def has_audio(path: Path) -> bool:
+    exe = shutil.which("ffprobe")
+    if not exe:
+        return False
+    try:
+        done = subprocess.run(
+            [exe, "-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return bool(done.stdout.strip())
+
+
+def join_command(exe: str, clips: list[dict[str, Any]], dest: Path) -> list[str]:
+    """여러 영상을 순서대로 한 파일로 잇는 ffmpeg 명령.
+
+    clips: [{path, width, height, fps, duration, audio}]. 테이크마다 해상도가 다를 수 있어 첫 영상의 크기에
+    맞춰 비율을 지키며 채우고(남는 곳은 검정), 소리가 없는 영상에는 같은 길이의 무음을 넣는다.
+    """
+    first = clips[0]
+    width = int(first.get("width") or 1920) // 2 * 2
+    height = int(first.get("height") or 816) // 2 * 2
+    fps = first.get("fps") or 24
+    with_audio = any(c.get("audio") for c in clips)
+    command = [exe, "-y", "-v", "error"]
+    for clip in clips:
+        command += ["-i", str(clip["path"])]
+    parts, labels = [], []
+    for index, clip in enumerate(clips):
+        parts.append(
+            f"[{index}:v]scale={width}:{height}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},format=yuv420p[v{index}]"
+        )
+        labels.append(f"[v{index}]")
+        if with_audio:
+            if clip.get("audio"):
+                parts.append(f"[{index}:a]aresample=48000,aformat=channel_layouts=stereo[a{index}]")
+            else:
+                length = float(clip.get("duration") or 0) or 1.0
+                parts.append(f"anullsrc=r=48000:cl=stereo,atrim=duration={length:.3f}[a{index}]")
+            labels.append(f"[a{index}]")
+    parts.append(f"{''.join(labels)}concat=n={len(clips)}:v=1:a={1 if with_audio else 0}[v]" + ("[a]" if with_audio else ""))
+    command += ["-filter_complex", ";".join(parts), "-map", "[v]"]
+    if with_audio:
+        command += ["-map", "[a]", "-c:a", "aac", "-b:a", "192k"]
+    command += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-movflags", "+faststart", str(dest)]
+    return command
+
+
+def join(files: list[Path], dest: Path, *, timeout_s: float = 900.0) -> Path:
+    """영상들을 순서대로 이어 dest에 쓴다. ffmpeg가 없거나 실패하면 JoinError."""
+    exe = shutil.which("ffmpeg")
+    if not exe:
+        raise JoinError("ffmpeg가 없어 한 파일로 잇지 못했습니다. 컷별 파일은 그대로 내보냈습니다.")
+    if not files:
+        raise JoinError("이을 영상이 없습니다.")
+    clips = [{"path": path, **info(path), "audio": has_audio(path)} for path in files]
+    tmp = dest.with_name(dest.stem + ".part" + dest.suffix)
+    try:
+        done = subprocess.run(
+            join_command(exe, clips, tmp),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except subprocess.TimeoutExpired:
+        tmp.unlink(missing_ok=True)
+        raise JoinError("한 파일로 잇는 데 너무 오래 걸려 그만두었습니다.") from None
+    except OSError as error:
+        raise JoinError(f"ffmpeg를 실행하지 못했습니다: {error}") from error
+    if done.returncode != 0 or not tmp.exists():
+        tmp.unlink(missing_ok=True)
+        raise JoinError(f"한 파일로 잇지 못했습니다: {(done.stderr or '').strip()[-300:]}")
+    tmp.replace(dest)
+    return dest

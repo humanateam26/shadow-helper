@@ -113,6 +113,7 @@ const CLI_NAME = { claude: 'Claude Code', codex: 'Codex CLI', gemini: 'Gemini CL
 function parseRoute() {
   const parts = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
   if (parts[0] === 'cut' && parts[1] && parts[2]) return { page: 'cut', scene: parts[1], cut: parts[2] };
+  if (parts[0] === 'reel' && parts[1]) return { page: 'reel', scene: parts[1] };
   if (parts[0] === 'log') return { page: 'log' };
   if (parts[0] === 'settings') return { page: 'settings' };
   return { page: 'board', scene: parts[0] === 'scene' ? parts[1] : null };
@@ -130,7 +131,7 @@ async function navigate() {
 }
 
 function renderNav() {
-  const page = state.route.page === 'cut' ? 'board' : state.route.page;
+  const page = ['cut', 'reel'].includes(state.route.page) ? 'board' : state.route.page;
   const items = [['board', '#/', '씬 보드'], ['log', '#/log', '전체 기록'], ['settings', '#/settings', '환경설정']];
   document.getElementById('nav').innerHTML = items.map(([key, href, label]) => `<a href="${href}"${key === page ? ' aria-current="page"' : ''}>${label}</a>`).join('');
 }
@@ -249,7 +250,8 @@ function renderBoard() {
           <p class="dim">${esc(note)}</p>
         </div></a>`;
     }).join('');
-    main = `<div class="title-row"><h1>${esc(d.code)}</h1>${d.cuts.title ? `<span>${esc(d.cuts.title)}</span>` : ''}<p class="muted">${summary}</p></div>
+    main = `<div class="page-head"><div class="title-row"><h1>${esc(d.code)}</h1>${d.cuts.title ? `<span>${esc(d.cuts.title)}</span>` : ''}<p class="muted">${summary}</p></div>
+        <a class="btn" href="#/reel/${enc(d.code)}">이어보기 · 내보내기</a></div>
       ${notice}
       <div class="filters" role="group" aria-label="상태로 걸러 보기">${filters}</div>
       ${shown.length ? `<div class="cards">${cards}</div>` : '<p class="empty">이 상태에 해당하는 컷이 없습니다.</p>'}`;
@@ -262,6 +264,123 @@ function renderBoard() {
         <button class="btn sm">열기</button></form>
     </aside>
     <div class="main">${main}</div></div>`);
+}
+
+// 씬 이어보기 -------------------------------------------------------------------
+// 채택본(없으면 최신 테이크)을 컷 순서대로 이어 본다. 플레이어는 한 번만 그리고 직접 다룬다.
+// 3초마다 다시 읽어도 재생 중인 영상이 끊기지 않게 하기 위해서다.
+const reelUi = () => (state.ui[`reel:${state.route.scene}`] ||= { index: null, over: {}, auto: true, joined: false, unpicked: false, result: null, exporting: false });
+
+function reelItems() {
+  const ui = reelUi();
+  return state.data.reel.cuts.map((c) => {
+    const id = c.takes.some((t) => t.id === ui.over[c.label]) ? ui.over[c.label] : c.take;
+    return { ...c, shown: c.takes.find((t) => t.id === id) || null };
+  });
+}
+
+async function loadReel(first, route) {
+  const reel = await api('GET', `/api/scenes/${enc(route.scene)}/reel`);
+  if (route !== state.route) return;
+  state.data.reel = reel;
+  const ui = reelUi();
+  const items = reelItems();
+  if (ui.index === null || !items[ui.index]?.shown) ui.index = items.findIndex((c) => c.shown);
+  renderReel();
+  const video = document.getElementById('reel-video');
+  if (video && !video.dataset.bound) {
+    video.dataset.bound = '1';
+    video.addEventListener('ended', () => {
+      const next = reelItems().findIndex((c, i) => i > reelUi().index && c.shown);
+      if (reelUi().auto && next >= 0) reelShow(next, true);
+    });
+  }
+  if (video && !video.getAttribute('src') && ui.index >= 0) reelShow(ui.index, false);
+}
+
+function reelShow(index, play) {
+  const ui = reelUi();
+  const item = reelItems()[index];
+  if (!item?.shown) return;
+  ui.index = index;
+  const video = document.getElementById('reel-video');
+  if (video) {
+    if (video.getAttribute('src') !== item.shown.url) video.src = item.shown.url;
+    else video.currentTime = 0;
+    if (play) video.play().catch(() => {});
+  }
+  renderReel();
+}
+
+function renderReel() {
+  const r = state.data.reel;
+  const ui = reelUi();
+  const items = reelItems();
+  const scene = state.route.scene;
+  shell(['reel-head', 'reel-stage', 'reel-now', 'reel-strip']);
+  const missing = items.filter((c) => !c.picked).map((c) => c.label);
+  let result = '';
+  if (ui.exporting) result = '<p class="note run"><span class="row"><i class="spin"></i>내보내는 중입니다. 한 파일로 이을 때는 조금 걸립니다.</span></p>';
+  else if (ui.result) {
+    const x = ui.result;
+    result = `<div class="note"><p><strong>${x.files.length}개 컷</strong>을 내보냈습니다: <span class="mono">${esc(x.folder)}</span></p>
+      ${x.joined ? `<p>이어 붙인 파일: <span class="mono">${esc(x.joined.split(/[\\/]/).pop())}</span></p>` : ''}
+      ${x.skipped.length ? `<p>빠진 컷: ${esc(x.skipped.join(', '))}</p>` : ''}
+      <p class="dim">프리미어나 캡컷에는 이 폴더의 파일을 이름순으로 끌어다 놓으면 컷 순서대로 들어갑니다. 채택을 바꾸고 다시 내보내면 같은 이름의 파일이 바뀝니다.</p></div>
+      ${x.join_error ? `<p class="note fail">${esc(x.join_error)}</p>` : ''}`;
+  }
+  put('reel-head', `<div class="page" style="padding-bottom:0">
+    <div class="crumbs"><a href="#/scene/${enc(scene)}">씬 보드</a><span>/</span><span>${esc(scene)} 이어보기</span></div>
+    <div class="page-head">
+      <div class="title-row"><h1>${esc(scene)}</h1><span>이어보기</span><p class="muted">컷 ${items.length}개 · 영상 ${r.playable}개 · 채택 ${r.picked}개 · 약 ${Number(r.seconds).toFixed(1)}초</p></div>
+      <div class="row">
+        <label class="check"><input type="checkbox" data-change="reel-opt" data-key="unpicked"${ui.unpicked ? ' checked' : ''}>채택 안 된 컷은 최신 테이크로</label>
+        <label class="check"><input type="checkbox" data-change="reel-opt" data-key="joined"${ui.joined ? ' checked' : ''}>한 파일로도 잇기</label>
+        <button class="btn primary" data-act="reel-export"${ui.exporting || !r.playable ? ' disabled' : ''}>채택본 내보내기</button>
+        ${r.exported || ui.result ? '<button class="btn" data-act="reel-open-folder">내보낸 폴더 열기</button>' : ''}
+      </div>
+    </div>
+    ${result}
+    ${r.playable && missing.length && !ui.unpicked ? `<p class="dim">채택 전이라 내보내기에서 빠지는 컷: ${esc(missing.join(', '))}</p>` : ''}
+  </div>`);
+  if (!r.playable) {
+    put('reel-stage', '<div class="page"><p class="empty">이어 볼 영상이 아직 없습니다. 컷에서 생성을 마치면 여기 나옵니다.</p></div>');
+    put('reel-now', '');
+    put('reel-strip', '');
+    return;
+  }
+  put('reel-stage', '<div class="page" style="padding-bottom:0"><div class="player reel-player"><video id="reel-video" controls playsinline preload="auto"></video></div></div>');
+  const cur = items[ui.index] || items.find((c) => c.shown);
+  const before = items.map((c, i) => (c.shown && i < ui.index ? i : -1)).filter((i) => i >= 0);
+  const prev = before.length ? before[before.length - 1] : -1;
+  const next = items.findIndex((c, i) => i > ui.index && c.shown);
+  const first = items.findIndex((c) => c.shown);
+  const takeButtons = cur.takes.map((t) => `<button type="button" class="btn sm" data-act="reel-take" data-id="${t.id}" aria-pressed="${t.id === cur.shown.id}">${t.id}${t.picked ? ' · 채택' : ''}</button>`).join('');
+  put('reel-now', `<div class="page" style="padding-bottom:0"><section class="panel" aria-label="지금 보는 컷">
+    <div class="row" style="justify-content:space-between">
+      <div class="row"><span class="mono" style="font-size:18px">${cur.label}</span>${cur.title ? `<span>${esc(cur.title)}</span>` : ''}<span class="status ${cur.shown.picked ? 'picked' : 'review'}">${cur.shown.id}${cur.shown.picked ? ' 채택' : ' 채택 전'}</span></div>
+      <div class="row">
+        <button class="btn sm" data-act="reel-go" data-i="${first}">처음부터</button>
+        <button class="btn sm" data-act="reel-go" data-i="${prev}"${prev < 0 ? ' disabled' : ''}>이전 컷</button>
+        <button class="btn sm" data-act="reel-go" data-i="${next}"${next < 0 ? ' disabled' : ''}>다음 컷</button>
+        <label class="check"><input type="checkbox" data-change="reel-opt" data-key="auto"${ui.auto ? ' checked' : ''}>끝나면 다음 컷으로</label>
+      </div>
+    </div>
+    <div class="row">
+      <span class="label">이 컷의 테이크</span><div class="versions" role="group" aria-label="${cur.label} 테이크 바꿔 보기">${takeButtons}</div>
+      ${cur.shown.picked ? '' : `<button class="btn sm primary" data-act="reel-pick" data-cut="${cur.label}" data-take="${cur.shown.id}">${cur.label}에서 ${cur.shown.id} 채택</button>`}
+      <a class="btn sm ghost" href="#/cut/${enc(scene)}/${cur.cut}">컷 화면 열기</a>
+    </div>
+    ${cur.shown.memo ? `<p class="muted small">메모: ${esc(cur.shown.memo)}</p>` : ''}
+  </section></div>`);
+  const frames = items.map((c, i) => {
+    if (!c.shown) return `<a class="frame gap" href="#/cut/${enc(scene)}/${c.cut}"><span class="thumb">${c.running ? '생성 중' : '영상 없음'}</span><span class="cap"><b class="mono">${c.label}</b><span class="dim">컷 열기</span></span></a>`;
+    const seconds = c.shown.seconds ? `${Number(c.shown.seconds).toFixed(1)}초` : '';
+    return `<button type="button" class="frame" data-act="reel-go" data-i="${i}" aria-pressed="${i === ui.index}" aria-label="${c.label} ${c.shown.id} 재생">
+      <span class="thumb"><video src="${esc(c.shown.url)}#t=0.1" preload="metadata" muted playsinline tabindex="-1"></video><span class="tag">${c.shown.id}${c.shown.picked ? ' 채택' : ''}</span></span>
+      <span class="cap"><b class="mono">${c.label}</b><span class="dim">${seconds}</span></span></button>`;
+  }).join('');
+  put('reel-strip', `<div class="page"><div class="strip">${frames}</div></div>`);
 }
 
 // 컷 --------------------------------------------------------------------------
@@ -741,6 +860,31 @@ const actions = {
   },
   prep: async (el) => applyCut(await run(() => api('POST', cutPath('/prep'), { operation: el.dataset.op, input_id: el.dataset.id }), '전처리를 시작했습니다')),
   'input-remove': async (el) => applyCut(await run(() => api('DELETE', cutPath(`/inputs/${el.dataset.id}`)), '입력을 지웠습니다')),
+  // 씬 이어보기
+  'reel-go': (el) => reelShow(Number(el.dataset.i), true),
+  'reel-take': (el) => {
+    const ui = reelUi();
+    const cur = reelItems()[ui.index];
+    ui.over[cur.label] = el.dataset.id;
+    reelShow(ui.index, true);
+  },
+  'reel-pick': async (el) => {
+    // 재생이 다음 컷으로 넘어가는 순간에 눌러도, 버튼에 적혀 있던 컷과 테이크를 채택한다.
+    const { cut, take } = el.dataset;
+    const saved = await run(() => api('PUT', `/api/cuts/${enc(state.route.scene)}/${enc(cut)}/pick`, { take }), `${cut}에서 ${take}을 채택했습니다`);
+    if (saved) await refresh();
+  },
+  'reel-export': async () => {
+    const ui = reelUi();
+    ui.exporting = true;
+    ui.result = null;
+    renderReel();
+    const result = await run(() => api('POST', `/api/scenes/${enc(state.route.scene)}/export`, { joined: ui.joined, include_unpicked: ui.unpicked }));
+    ui.exporting = false;
+    ui.result = result;
+    renderReel();
+  },
+  'reel-open-folder': () => run(() => api('POST', `/api/scenes/${enc(state.route.scene)}/export/open-folder`)),
   // 환경설정
   'morphic-login': async () => { state.data.morphic = (await run(() => api('POST', '/api/morphic/login'))) || state.data.morphic; renderSettings(); },
   'morphic-logout': async () => { state.data.morphic = (await run(() => api('POST', '/api/morphic/logout'), '로그아웃했습니다')) || state.data.morphic; renderSettings(); },
@@ -788,6 +932,7 @@ const changes = {
   model: (el) => saveSetting({ models: { [el.dataset.cli]: el.value.trim() } }),
   skill: (el) => saveSetting({ skills: { [el.dataset.mode]: el.value } }),
   'project-choose': (el) => { state.ui.settings.chosen = el.value; renderSettings(); },
+  'reel-opt': (el) => { reelUi()[el.dataset.key] = el.checked; renderReel(); },
 };
 
 const submits = {
@@ -838,7 +983,7 @@ document.addEventListener('submit', (event) => {
 });
 
 // 주기적 갱신 -------------------------------------------------------------------
-const loaders = { board: loadBoard, cut: loadCut, log: loadLog, settings: loadSettings };
+const loaders = { board: loadBoard, cut: loadCut, reel: loadReel, log: loadLog, settings: loadSettings };
 let busy = false;
 
 async function refresh(first = false) {

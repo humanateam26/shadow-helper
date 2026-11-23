@@ -21,6 +21,14 @@ from . import APP_NAME, __version__, paths
 from .service import Service, ServiceError
 
 
+def _open_folder(folder) -> None:
+    """작업자 본인의 작업 폴더를 탐색기로 연다."""
+    if os.name == "nt":
+        os.startfile(str(folder))  # noqa: S606
+    else:
+        subprocess.Popen(["xdg-open", str(folder)])  # noqa: S603, S607
+
+
 class PrepBody(BaseModel):
     operation: str
     input_id: str
@@ -53,6 +61,11 @@ class GenerateBody(BaseModel):
     resolution: str | None = None
     seconds: int | None = None
     force_refs: bool = False
+
+
+class ExportBody(BaseModel):
+    joined: bool = False
+    include_unpicked: bool = False
 
 
 class PathBody(BaseModel):
@@ -103,6 +116,23 @@ def create_app(service: Service) -> FastAPI:
     @app.get("/api/scenes/{scene}/cuts")
     async def cuts(scene: str):
         return await service.cuts(scene)
+
+    @app.get("/api/scenes/{scene}/reel")
+    async def reel(scene: str):
+        return service.reel(scene)
+
+    @app.post("/api/scenes/{scene}/export")
+    async def export_scene(scene: str, body: ExportBody):
+        # 파일 복사와 ffmpeg 실행이 있어 다른 요청을 막지 않게 따로 돌린다.
+        return await asyncio.to_thread(service.export_scene, scene, joined=body.joined, include_unpicked=body.include_unpicked)
+
+    @app.post("/api/scenes/{scene}/export/open-folder")
+    async def open_export_folder(scene: str):
+        folder = service.export_dir(scene)
+        if not folder.is_dir():
+            raise ServiceError("아직 내보낸 적이 없습니다.", 404)
+        _open_folder(folder)
+        return {"opened": str(folder)}
 
     @app.get("/api/cuts/{scene}/{cut}")
     async def cut(scene: str, cut: str):
@@ -169,10 +199,7 @@ def create_app(service: Service) -> FastAPI:
     async def open_folder(scene: str, cut: str):
         folder = service.store.cut_dir(scene, cut)
         folder.mkdir(parents=True, exist_ok=True)
-        if os.name == "nt":
-            os.startfile(str(folder))  # noqa: S606 - 작업자 본인의 컷 폴더를 탐색기로 연다
-        else:
-            subprocess.Popen(["xdg-open", str(folder)])
+        _open_folder(folder)
         return {"opened": str(folder)}
 
     @app.get("/api/log")
