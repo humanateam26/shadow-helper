@@ -131,9 +131,20 @@ Morphic 공식 MCP(`https://mcp.morphic.com/mcp`)를 앱이 직접 부릅니다.
 
 Morphic 로그인은 앱을 **공개 주소의 JSON 문서(client metadata)** 로 식별합니다. 팀에서 한 번만 준비하면 됩니다.
 
-1. [docs/morphic-client-metadata.example.json](docs/morphic-client-metadata.example.json)을 복사해 `client_id`를 그 파일이 올라갈 주소로 바꿉니다.
-2. 누구나 https로 읽을 수 있는 곳에 올립니다(회사 웹사이트, 공개 저장소의 Pages 등). 비밀 정보는 들어 있지 않습니다.
+1. [docs/morphic-client-metadata.example.json](docs/morphic-client-metadata.example.json)을 복사해 `client_id`를 그 파일이 올라갈 주소로 바꿉니다. 주소와 글자 하나까지 같아야 합니다.
+2. 누구나 https로 읽을 수 있고 **`Content-Type: application/json`으로 내주는 곳**에 올립니다(회사 웹사이트, GitHub Pages 등). 비밀 정보는 들어 있지 않습니다.
 3. 각 작업자가 환경설정의 "Morphic 로그인용 앱 등록 주소"에 그 주소를 넣고 "Morphic 로그인"을 누릅니다.
+
+Morphic이 문서를 거절하는 경우(2026-11-24 확인):
+
+- gist의 raw 주소(`gist.githubusercontent.com`)는 `text/plain`으로 내주기 때문에 거절됩니다.
+- 문서 안의 `client_id`가 실제로 읽힌 주소와 다르면 거절됩니다.
+
+지금 올려 둔 문서는 공개 gist이고, 주소는 아래와 같습니다. gist를 JSON 형식으로 내주는 외부 중계 서비스(githack)를 거치므로, 그 서비스가 멈추면 로그인이 안 됩니다. 팀 전체가 쓰기 전에 GitHub Pages나 회사 서버로 옮기는 편이 안전합니다. 주소를 옮기면 작업자마다 한 번 다시 로그인해야 합니다.
+
+```
+https://gist.githack.com/cmgeugene/ee4ac253e1dd72cc8382bf88a975e986/raw/shadow-helper-client.json
+```
 
 포트를 8765가 아닌 값으로 바꿔 쓰면 문서의 `redirect_uris`도 같이 바꿔야 합니다.
 
@@ -162,7 +173,7 @@ Morphic에 올리는 파일 이름은 `S17_C03_anchor_upscaled_A`처럼 씬·컷
 
 - **CLI로 실제 프롬프트 만들기** — 개발 PC의 Claude Code·Codex는 로그인이 만료돼 401을 돌려줬고 Gemini는 응답 없이 멈췄습니다. 실행, 시간 초과 처리, 오류 표시까지만 확인했습니다. 각 CLI를 터미널에서 한 번 실행해 로그인한 뒤 환경설정의 "로그인까지 확인"으로 시험하세요.
 
-- **Morphic 로그인과 생성** — 위의 공개 JSON 문서가 있어야 시험할 수 있습니다. 호출 형식은 Morphic MCP 도구 정의에 맞춰 썼습니다.
+- **Morphic 로그인과 생성** — Morphic 인증 서버가 위의 등록 문서를 읽고 동의 화면으로 넘겨 주는 것까지 확인했습니다. 그 뒤(동의, 토큰 발급, 프로젝트 목록, 업로드, 생성)는 아직 해 보지 않았습니다. 호출 형식은 Morphic MCP 도구 정의에 맞춰 썼습니다.
 - **master-keyframe, depth-your-3d 호출** — 두 서비스의 코드에서 읽은 API 형식에 맞춰 썼고, 가짜 서버로만 시험했습니다. 실제 서버에 처음 붙일 때 확인이 필요합니다.
 - 프롬프트의 `@image1`을 Morphic에 보낼 때 `@Image1`로 바꿉니다(Morphic 도구 설명 기준). 실제 생성에서 이 표기가 맞는지는 첫 생성 때 확인해야 합니다.
 
