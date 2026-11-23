@@ -102,7 +102,7 @@ const fmtSpan = (from, to) => {
   return seconds < 60 ? `${seconds}초` : `${Math.floor(seconds / 60)}분 ${seconds % 60}초`;
 };
 const metaText = (meta = {}) => [meta.width && `${meta.width}×${meta.height}`, meta.duration && `${Number(meta.duration).toFixed(1)}초`].filter(Boolean).join(' · ');
-const GROUPS = { picked: '채택', review: '검토 대기', running: '진행 중', fail: '실패', idle: '미착수' };
+const GROUPS = { picked: '채택', partial: '일부 채택', review: '검토 대기', running: '진행 중', fail: '실패', idle: '미착수' };
 const TAKE_STATUS = { queued: '대기', running: '생성 중', done: '완료', failed: '실패', cancelled: '취소' };
 const CONTI = [['shot_size', '샷 크기'], ['lens', '렌즈'], ['camera_position', '카메라 위치'], ['movement', '카메라 무브'], ['directing_point', '연출 포인트'], ['dof', '심도'], ['primary_focus', '포커스'], ['focus_planes', '포커스 면'], ['focus_transition', '포커스 전환'], ['focus_purpose', '포커스 의도']];
 const SUMMARY = [['target_summary', '이 컷의 내용'], ['source_summary', '극적 맥락'], ['continuity_before', '앞 상황'], ['continuity_after', '뒤 상황']];
@@ -230,11 +230,18 @@ function renderBoard() {
       .map(([key, label, count]) => `<button type="button" class="btn sm" data-act="filter" data-key="${key}" aria-pressed="${ui.filter === key}">${label} ${count}</button>`).join('');
     const shown = cuts.filter((c) => ui.filter === 'all' || c.group === ui.filter);
     const cards = shown.map((c) => {
-      const take = c.picked || c.thumb_take;
+      const take = c.picked[0] || c.thumb_take;
+      const shots = c.shots || [];
+      const left = shots.filter((x) => !x.by.length).map((x) => x.label);
+      const elsewhere = [...new Set(shots.flatMap((x) => x.by).map((by) => by.split('·')[0]).filter((unit) => unit !== c.label))];
+      // 샷이 여럿이거나 다른 컷의 작업에 묶인 샷이 있으면 샷별로 보여 준다.
+      const chips = shots.length > 1 || elsewhere.length
+        ? `<div class="shotchips" aria-label="샷별 채택">${shots.map((x) => `<span class="shotchip${x.by.length ? ' on' : ''}" title="${esc(x.by.length ? `${x.by.join(', ')}로 채택` : '채택 전')}">${esc(x.label)}</span>`).join('')}</div>` : '';
       const media = take
-        ? `<video src="/files/${enc(c.scene)}/${c.label}/takes/${take}.mp4#t=0.1" preload="metadata" muted playsinline></video><span class="tag">${take}${c.picked ? ' 채택' : ''}</span>`
+        ? `<video src="/files/${enc(c.scene)}/${c.label}/takes/${take}.mp4#t=0.1" preload="metadata" muted playsinline></video><span class="tag">${take}${c.picked.length ? ' 채택' : ''}</span>`
         : c.thumb_url ? `<img src="${esc(c.thumb_url)}" alt="" loading="lazy"><span class="tag">앵커샷</span>` : '자료 없음';
-      const note = c.group === 'picked' ? `테이크 ${c.take_count}개 · ${c.picked} 채택`
+      const note = c.group === 'picked' ? (c.picked.length ? `테이크 ${c.take_count}개 · ${c.picked.join(', ')} 채택${elsewhere.length ? ` · ${elsewhere.join(', ')}에도 담김` : ''}` : `${elsewhere.join(', ')}의 테이크에 담겨 채택됨`)
+        : c.group === 'partial' ? `아직 채택 전인 샷: ${left.join(', ')}`
         : c.group === 'review' ? `테이크 ${c.take_count}개 · 채택할 테이크를 골라 주세요`
         : c.group === 'running' ? c.status
         : c.group === 'fail' ? '마지막 테이크 실패 · 사유 보기'
@@ -247,6 +254,7 @@ function renderBoard() {
           <div class="row" style="gap:8px"><span class="code">${c.label}</span><span class="dim">${esc(meta)}</span><span class="status ${c.group}" style="margin-left:auto">${esc(c.status)}</span></div>
           ${c.title ? `<p class="small">${esc(c.title)}</p>` : ''}
           <div class="steps">${[['material', '자료'], ['prep', '전처리'], ['generate', '생성'], ['pick', '채택']].map(([key, label]) => `<div><i class="${c.steps[key]}"></i>${label}</div>`).join('')}</div>
+          ${chips}
           <p class="dim">${esc(note)}</p>
         </div></a>`;
     }).join('');
@@ -276,7 +284,7 @@ const reelUi = () => (state.ui[`reel:${state.route.scene}`] ||= { index: null, o
 function reelItems() {
   const ui = reelUi();
   return state.data.reel.cuts.map((c) => {
-    const id = c.takes.some((t) => t.id === ui.over[c.label]) ? ui.over[c.label] : c.take;
+    const id = c.takes.some((t) => t.id === ui.over[c.key]) ? ui.over[c.key] : c.take;
     return { ...c, shown: c.takes.find((t) => t.id === id) || null };
   });
 }
@@ -320,7 +328,7 @@ function renderReel() {
   const items = reelItems();
   const scene = state.route.scene;
   shell(['reel-head', 'reel-stage', 'reel-now', 'reel-strip']);
-  const missing = items.filter((c) => !c.picked).map((c) => c.label);
+  const missing = items.filter((c) => !c.picked).map((c) => c.name);
   let result = '';
   if (ui.exporting) result = '<p class="note run"><span class="row"><i class="spin"></i>내보내는 중입니다. 한 파일로 이을 때는 조금 걸립니다.</span></p>';
   else if (ui.result) {
@@ -334,7 +342,7 @@ function renderReel() {
   put('reel-head', `<div class="page" style="padding-bottom:0">
     <div class="crumbs"><a href="#/scene/${enc(scene)}">씬 보드</a><span>/</span><span>${esc(scene)} 이어보기</span></div>
     <div class="page-head">
-      <div class="title-row"><h1>${esc(scene)}</h1><span>이어보기</span><p class="muted">컷 ${items.length}개 · 영상 ${r.playable}개 · 채택 ${r.picked}개 · 약 ${Number(r.seconds).toFixed(1)}초</p></div>
+      <div class="title-row"><h1>${esc(scene)}</h1><span>이어보기</span><p class="muted">구간 ${items.length}개 · 영상 ${r.playable}개 · 채택 ${r.picked}개 · 약 ${Number(r.seconds).toFixed(1)}초</p></div>
       <div class="row">
         <label class="check"><input type="checkbox" data-change="reel-opt" data-key="unpicked"${ui.unpicked ? ' checked' : ''}>채택 안 된 컷은 최신 테이크로</label>
         <label class="check"><input type="checkbox" data-change="reel-opt" data-key="joined"${ui.joined ? ' checked' : ''}>한 파일로도 잇기</label>
@@ -343,7 +351,8 @@ function renderReel() {
       </div>
     </div>
     ${result}
-    ${r.playable && missing.length && !ui.unpicked ? `<p class="dim">채택 전이라 내보내기에서 빠지는 컷: ${esc(missing.join(', '))}</p>` : ''}
+    ${r.conflicts.length ? `<p class="note fail">같은 샷이 두 테이크에 들어 있습니다. 한쪽 채택을 풀어 주세요: ${esc(r.conflicts.join(' / '))}</p>` : ''}
+    ${r.playable && missing.length && !ui.unpicked ? `<p class="dim">채택 전이라 내보내기에서 빠지는 구간: ${esc(missing.join(', '))}</p>` : ''}
   </div>`);
   if (!r.playable) {
     put('reel-stage', '<div class="page"><p class="empty">이어 볼 영상이 아직 없습니다. 컷에서 생성을 마치면 여기 나옵니다.</p></div>');
@@ -360,7 +369,7 @@ function renderReel() {
   const takeButtons = cur.takes.map((t) => `<button type="button" class="btn sm" data-act="reel-take" data-id="${t.id}" aria-pressed="${t.id === cur.shown.id}">${t.id}${t.picked ? ' · 채택' : ''}</button>`).join('');
   put('reel-now', `<div class="page" style="padding-bottom:0"><section class="panel" aria-label="지금 보는 컷">
     <div class="row" style="justify-content:space-between">
-      <div class="row"><span class="mono" style="font-size:18px">${cur.label}</span>${cur.title ? `<span>${esc(cur.title)}</span>` : ''}<span class="status ${cur.shown.picked ? 'picked' : 'review'}">${cur.shown.id}${cur.shown.picked ? ' 채택' : ' 채택 전'}</span></div>
+      <div class="row"><span class="mono" style="font-size:18px">${esc(cur.name)}</span>${cur.title ? `<span>${esc(cur.title)}</span>` : ''}<span class="status ${cur.shown.picked ? 'picked' : 'review'}">${cur.shown.id}${cur.shown.picked ? ' 채택' : ' 채택 전'}</span></div>
       <div class="row">
         <button class="btn sm" data-act="reel-go" data-i="${first}">처음부터</button>
         <button class="btn sm" data-act="reel-go" data-i="${prev}"${prev < 0 ? ' disabled' : ''}>이전 컷</button>
@@ -369,20 +378,66 @@ function renderReel() {
       </div>
     </div>
     <div class="row">
-      <span class="label">이 컷의 테이크</span><div class="versions" role="group" aria-label="${cur.label} 테이크 바꿔 보기">${takeButtons}</div>
-      ${cur.shown.picked ? '' : `<button class="btn sm primary" data-act="reel-pick" data-cut="${cur.label}" data-take="${cur.shown.id}">${cur.label}에서 ${cur.shown.id} 채택</button>`}
+      <span class="label">같은 샷을 담은 테이크</span><div class="versions" role="group" aria-label="${esc(cur.name)} 테이크 바꿔 보기">${takeButtons}</div>
+      ${cur.shown.picked ? '' : `<button class="btn sm primary" data-act="reel-pick" data-cut="${cur.label}" data-take="${cur.shown.id}" data-name="${esc(cur.name)}">${esc(cur.name)}: ${cur.shown.id} 채택</button>`}
       <a class="btn sm ghost" href="#/cut/${enc(scene)}/${cur.cut}">컷 화면 열기</a>
     </div>
     ${cur.shown.memo ? `<p class="muted small">메모: ${esc(cur.shown.memo)}</p>` : ''}
   </section></div>`);
   const frames = items.map((c, i) => {
-    if (!c.shown) return `<a class="frame gap" href="#/cut/${enc(scene)}/${c.cut}"><span class="thumb">${c.running ? '생성 중' : '영상 없음'}</span><span class="cap"><b class="mono">${c.label}</b><span class="dim">컷 열기</span></span></a>`;
+    if (!c.shown) return `<a class="frame gap" href="#/cut/${enc(scene)}/${c.cut}"><span class="thumb">${c.running ? '생성 중' : '영상 없음'}</span><span class="cap"><b class="mono">${esc(c.name)}</b><span class="dim">컷 열기</span></span></a>`;
     const seconds = c.shown.seconds ? `${Number(c.shown.seconds).toFixed(1)}초` : '';
-    return `<button type="button" class="frame" data-act="reel-go" data-i="${i}" aria-pressed="${i === ui.index}" aria-label="${c.label} ${c.shown.id} 재생">
+    return `<button type="button" class="frame" data-act="reel-go" data-i="${i}" aria-pressed="${i === ui.index}" aria-label="${esc(c.name)} ${c.shown.id} 재생">
       <span class="thumb"><video src="${esc(c.shown.url)}#t=0.1" preload="metadata" muted playsinline tabindex="-1"></video><span class="tag">${c.shown.id}${c.shown.picked ? ' 채택' : ''}</span></span>
-      <span class="cap"><b class="mono">${c.label}</b><span class="dim">${seconds}</span></span></button>`;
+      <span class="cap"><b class="mono">${esc(c.name)}</b><span class="dim">${seconds}</span></span></button>`;
   }).join('');
   put('reel-strip', `<div class="page"><div class="strip">${frames}</div></div>`);
+}
+
+// 샷 구성 ------------------------------------------------------------------------
+// 한 번에 생성할 샷은 작업자가 정한다. master-keyframe의 컷·샷 구성은 출발점일 뿐이다.
+function renderShots(c, ui) {
+  const shots = c.shots;
+  const rows = shots.map((shot, index) => {
+    const use = shot.use !== false;
+    const badge = shot.manual ? '<span class="tagchip off">직접 추가</span>' : shot.from ? `<span class="tagchip">${esc(shot.from)}에서 가져옴</span>` : '';
+    const info = [shot.shot_size, shot.runtime_seconds && `${shot.runtime_seconds}초`, `입력 ${shot.input_count}개`, shot.note].filter(Boolean).map(esc).join(' · ');
+    return `<li class="shotrow${use ? '' : ' off'}">
+      <label class="check"><input type="checkbox" data-change="shot-use" data-label="${esc(shot.label)}"${use ? ' checked' : ''}>이번 생성에 포함</label>
+      <span class="mono" style="font-size:15px">${esc(shot.label)}</span>${badge}<span class="dim">${info}</span>
+      <span class="row" style="margin-left:auto;gap:6px">
+        <button type="button" class="btn sm" data-act="shot-move" data-label="${esc(shot.label)}" data-dir="-1" aria-label="샷 ${esc(shot.label)} 앞으로"${index === 0 ? ' disabled' : ''}>앞으로</button>
+        <button type="button" class="btn sm" data-act="shot-move" data-label="${esc(shot.label)}" data-dir="1" aria-label="샷 ${esc(shot.label)} 뒤로"${index === shots.length - 1 ? ' disabled' : ''}>뒤로</button>
+        <button type="button" class="btn sm danger" data-act="shot-remove" data-label="${esc(shot.label)}">지우기</button>
+      </span></li>`;
+  }).join('');
+  const others = (state.data.sceneCuts || []).filter((x) => x.shots.length);
+  if (!others.some((x) => String(x.cut) === String(ui.fromCut))) ui.fromCut = (others.find((x) => x.cut !== c.cut) || others[0] || {}).cut ?? '';
+  const from = others.find((x) => String(x.cut) === String(ui.fromCut));
+  const importer = others.length
+    ? `<form class="sub" data-submit="shot-import"><span class="label">다른 컷에서 가져오기</span>
+        <div class="row">
+          <select name="from_cut" aria-label="가져올 컷" class="w-m" data-change="shot-from">${others.map((x) => `<option value="${x.cut}"${String(x.cut) === String(ui.fromCut) ? ' selected' : ''}>${x.label}${x.title ? ` · ${esc(x.title)}` : ''}</option>`).join('')}</select>
+          <select name="from_shot" aria-label="가져올 샷" class="w-s">${(from?.shots || []).map((x) => `<option value="${esc(x.label)}">샷 ${esc(x.label)}</option>`).join('')}</select>
+          <select name="replace" aria-label="쓰는 방법" style="flex:1 1 220px">
+            <option value="">새 샷으로 뒤에 붙이기 (컷을 넘는 멀티컷)</option>
+            ${shots.map((x) => `<option value="${esc(x.label)}">이 컷 샷 ${esc(x.label)}의 앵커샷으로 쓰기</option>`).join('')}
+          </select>
+          <button class="btn sm">가져오기</button>
+        </div>
+        <p class="dim">붙이면 그 샷의 앵커샷·영상·전처리 결과·콘티가 함께 옵니다. 앵커샷으로 쓰면 구성은 그대로 두고 앵커샷만 바뀝니다.</p></form>`
+    : '<p class="dim">다른 컷에서 샷을 가져오려면 master-keyframe이 연결돼 있거나, 그 컷의 자료를 먼저 받아 두어야 합니다.</p>';
+  put('cut-shots', `<div class="page" style="padding-bottom:0"><section class="panel" aria-label="샷 구성">
+    <header><h2>샷 구성</h2><span class="muted small">한 번에 생성할 샷입니다. master-keyframe의 구성은 출발점이고, 자유롭게 바꿀 수 있습니다.</span></header>
+    ${shots.length ? `<ul class="shotlist">${rows}</ul>
+      <p class="small">지금 구성으로 생성하면 담기는 샷: <strong>${esc(c.next_covers || '없음')}</strong> <span class="dim">· 테이크는 담은 샷을 기록하고, 샷이 겹치지 않는 테이크는 함께 채택할 수 있습니다.</span></p>`
+      : '<p class="dim">아직 샷이 없습니다. 자료를 가져오거나 아래에서 샷을 추가하세요. 샷 없이 파일만 넣어 만들면 컷 전체를 담은 테이크로 기록합니다.</p>'}
+    <div class="cols">${importer}
+      <form class="sub" data-submit="shot-add"><span class="label">콘티에 없는 샷 추가</span>
+        <div class="row"><input type="text" name="label" aria-label="샷 이름" placeholder="인서트" class="w-s" required><input type="text" name="note" aria-label="메모 (선택)" placeholder="메모 (선택) — 프롬프트 작성에 전달됩니다" style="flex:1 1 200px"><button class="btn sm">추가</button></div>
+        <p class="dim">추가한 뒤 아래 "이 PC의 파일 추가"에서 샷 이름을 적어 앵커샷이나 영상을 넣습니다.</p></form>
+    </div>
+  </section></div>`);
 }
 
 // 컷 --------------------------------------------------------------------------
@@ -395,6 +450,10 @@ async function loadCut(first, route) {
   const cut = await api('GET', `/api/cuts/${enc(route.scene)}/${enc(route.cut)}`);
   if (route !== state.route) return;
   state.data.cut = cut;
+  if (first) {
+    // 다른 컷에서 샷을 가져올 때 고를 목록. 늦게 와도 화면은 먼저 그린다.
+    api('GET', `/api/scenes/${enc(route.scene)}/cuts`).then((found) => { if (route === state.route) { state.data.sceneCuts = found.cuts; renderCut(); } }).catch(() => {});
+  }
   renderCut();
   ensureEstimate();
 }
@@ -432,7 +491,8 @@ const diffHtml = (diff) => diff.map((d) => `<p class="${d.op === '-' ? 'minus' :
 function renderCut() {
   const c = state.data.cut;
   const ui = cutUi();
-  shell(['cut-head', 'cut-new', 'cut-takes', 'cut-inputs', 'cut-add', 'cut-materials']);
+  shell(['cut-head', 'cut-shots', 'cut-new', 'cut-takes', 'cut-inputs', 'cut-add', 'cut-materials']);
+  renderShots(c, ui);
   const s = c.summary;
   const credits = c.takes.reduce((sum, t) => sum + (t.credits_charged || 0), 0);
   const running = c.activities.filter((a) => a.status === 'running');
@@ -522,20 +582,20 @@ function renderCut() {
     </div>${draftPanel}</section></div>`);
 
   // 테이크 ---------------------------------------------------------------------
-  if (!c.takes.some((t) => t.id === ui.sel)) ui.sel = c.picked || (c.takes.length ? c.takes[c.takes.length - 1].id : null);
+  if (!c.takes.some((t) => t.id === ui.sel)) ui.sel = c.picked[0] || (c.takes.length ? c.takes[c.takes.length - 1].id : null);
   let takes = '<p class="empty">아직 테이크가 없습니다. 위에서 초안을 만들고 생성하면 여기에 쌓입니다.</p>';
   if (c.takes.length) {
     const list = [...c.takes].reverse().map((t) => {
-      const picked = c.picked === t.id;
+      const picked = c.picked.includes(t.id);
       const chip = picked ? '<span class="status picked">채택</span>' : t.status === 'done' ? '' : `<span class="status ${t.status === 'failed' ? 'fail' : 'running'}">${TAKE_STATUS[t.status] || t.status}</span>`;
       const charge = t.credits_charged ?? t.credits_estimated;
       return `<button type="button" class="take" data-act="take" data-id="${t.id}" aria-pressed="${ui.sel === t.id}">
         <span class="head"><span class="id">${t.id}</span><span class="dim">${fmtTime(t.created_at)}</span><span style="margin-left:auto">${chip}</span></span>
-        <span class="dim">${t.resolution} · ${t.seconds}초 · ${num(charge)} 크레딧${t.credits_charged == null ? ' (예상)' : ''}</span>
+        <span class="dim">${esc(t.covers_text)} · ${t.resolution} · ${t.seconds}초 · ${num(charge)} 크레딧${t.credits_charged == null ? ' (예상)' : ''}</span>
         ${t.memo ? `<span class="small">${esc(t.memo)}</span>` : ''}</button>`;
     }).join('');
     const t = c.takes.find((x) => x.id === ui.sel);
-    const picked = c.picked === t.id;
+    const picked = c.picked.includes(t.id);
     let player = '';
     if (t.status === 'done' && t.url) player = `<div class="player"><video src="${esc(t.url)}" controls loop playsinline preload="metadata"></video></div>`;
     else if (t.status === 'failed') player = `<p class="note fail">생성에 실패했습니다: ${esc(t.error)}<br>이 테이크는 과금되지 않은 것으로 기록했습니다. Morphic에서 실제 과금 여부를 한 번 확인해 주세요.</p>`;
@@ -620,10 +680,10 @@ function renderCut() {
   const m = c.materials;
   let materials = '<p class="empty">master-keyframe에서 아직 자료를 가져오지 않았습니다.</p>';
   if (m) {
-    const shots = m.shots.map((shot) => {
+    const shots = c.shots.filter((shot) => !shot.manual).map((shot) => {
       const rows = CONTI.filter(([key]) => shot[key]).map(([key, label]) => `<div><dt>${label}</dt><dd>${esc(shot[key])}</dd></div>`).join('');
       const summary = SUMMARY.filter(([key]) => shot.summary?.[key]).map(([key, label]) => `<p class="small"><span class="label">${label}</span> ${esc(shot.summary[key])}</p>`).join('');
-      return `<div class="sub"><div class="row"><h3>샷 ${esc(shot.label)}</h3><span class="dim">${[shot.display_code, shot.runtime_seconds && `${shot.runtime_seconds}초`, shot.anchor_level && `앵커: ${shot.anchor_level}`].filter(Boolean).map(esc).join(' · ')}</span></div>
+      return `<div class="sub"><div class="row"><h3>샷 ${esc(shot.label)}</h3><span class="dim">${[shot.from && `${shot.from}에서 가져옴`, shot.display_code, shot.runtime_seconds && `${shot.runtime_seconds}초`, shot.anchor_level && `앵커: ${shot.anchor_level}`].filter(Boolean).map(esc).join(' · ')}</span></div>
         ${rows ? `<dl class="kv">${rows}</dl>` : '<p class="dim">콘티 항목이 비어 있습니다.</p>'}${summary}</div>`;
     }).join('');
     materials = `<div class="cols">${shots}</div>
@@ -849,7 +909,12 @@ const actions = {
   pick: async () => {
     const c = state.data.cut;
     const ui = cutUi();
-    applyCut(await run(() => api('PUT', cutPath('/pick'), { take: c.picked === ui.sel ? null : ui.sel }), c.picked === ui.sel ? '채택을 풀었습니다' : `${ui.sel}을 채택했습니다`));
+    const on = !c.picked.includes(ui.sel);
+    const data = await run(() => api('PUT', cutPath('/pick'), { take: ui.sel, on }));
+    if (!data) return;
+    // 같은 샷을 담은 채택본이 있었으면 그쪽이 풀린다. 샷이 겹치지 않는 테이크는 함께 채택된다.
+    toast(!on ? '채택을 풀었습니다' : data.pick_replaced.length ? `${ui.sel}을 채택했습니다. 같은 샷을 담은 ${data.pick_replaced.join(', ')}의 채택은 풀었습니다` : `${ui.sel}을 채택했습니다`);
+    applyCut(data);
   },
   'base-take': () => { const ui = cutUi(); ui.baseTake = ui.sel; renderCut(); document.getElementById('instruction')?.focus(); },
   'base-clear': () => { cutUi().baseTake = null; renderCut(); },
@@ -860,6 +925,15 @@ const actions = {
     const data = await run(() => api('PUT', cutPath(`/takes/${ui.sel}/memo`), { text: ui.memo }), '메모를 저장했습니다');
     if (data) { ui.memo = null; applyCut(data); }
   },
+  'shot-move': async (el) => {
+    const labels = state.data.cut.shots.map((x) => x.label);
+    const at = labels.indexOf(el.dataset.label);
+    const to = at + Number(el.dataset.dir);
+    if (at < 0 || to < 0 || to >= labels.length) return;
+    [labels[at], labels[to]] = [labels[to], labels[at]];
+    applyCut(await run(() => api('PUT', cutPath('/shots'), { order: labels })));
+  },
+  'shot-remove': async (el) => applyCut(await run(() => api('PUT', cutPath('/shots'), { remove: el.dataset.label }), `샷 ${el.dataset.label}을 이 구성에서 지웠습니다. 다시 쓰려면 "다른 컷에서 가져오기"로 넣습니다`)),
   prep: async (el) => applyCut(await run(() => api('POST', cutPath('/prep'), { operation: el.dataset.op, input_id: el.dataset.id }), '전처리를 시작했습니다')),
   'input-remove': async (el) => applyCut(await run(() => api('DELETE', cutPath(`/inputs/${el.dataset.id}`)), '입력을 지웠습니다')),
   // 씬 이어보기
@@ -867,13 +941,13 @@ const actions = {
   'reel-take': (el) => {
     const ui = reelUi();
     const cur = reelItems()[ui.index];
-    ui.over[cur.label] = el.dataset.id;
+    ui.over[cur.key] = el.dataset.id;
     reelShow(ui.index, true);
   },
   'reel-pick': async (el) => {
     // 재생이 다음 컷으로 넘어가는 순간에 눌러도, 버튼에 적혀 있던 컷과 테이크를 채택한다.
-    const { cut, take } = el.dataset;
-    const saved = await run(() => api('PUT', `/api/cuts/${enc(state.route.scene)}/${enc(cut)}/pick`, { take }), `${cut}에서 ${take}을 채택했습니다`);
+    const { cut, take, name } = el.dataset;
+    const saved = await run(() => api('PUT', `/api/cuts/${enc(state.route.scene)}/${enc(cut)}/pick`, { take, on: true }), `${name}: ${take}을 채택했습니다`);
     if (saved) await refresh();
   },
   'reel-export': async () => {
@@ -923,6 +997,8 @@ async function startDraft(fresh) {
 const changes = {
   mode: async (el) => applyCut(await run(() => api('PUT', cutPath('/mode'), { mode: el.value }))),
   resolution: (el) => { cutUi().resolution = el.value; ensureEstimate(); },
+  'shot-use': async (el) => applyCut(await run(() => api('PUT', cutPath('/shots'), { use: { [el.dataset.label]: el.checked } }))),
+  'shot-from': (el) => { cutUi().fromCut = el.value; el.blur(); renderCut(); },
   use: async (el) => applyCut(await run(() => api('PATCH', cutPath(`/inputs/${el.dataset.id}`), { use: el.checked }))),
   log: (el) => { state.ui.log[el.dataset.key] = el.value; loadLog(false); },
   setting: async (el) => {
@@ -942,6 +1018,16 @@ const submits = {
     // 컷 번호를 비우면 그 씬의 보드를 연다.
     const scene = enc(form.scene.value.trim().toUpperCase());
     location.hash = form.cut.value ? `#/cut/${scene}/${Number(form.cut.value)}` : `#/scene/${scene}`;
+  },
+  'shot-import': async (form) => {
+    const body = { from_cut: Number(form.from_cut.value), from_shot: form.from_shot.value, replace: form.replace.value || null };
+    const where = `C${String(body.from_cut).padStart(2, '0')} 샷 ${body.from_shot}`;
+    const data = await run(() => api('POST', cutPath('/shots/import'), body), body.replace ? `샷 ${body.replace}의 앵커샷을 ${where}의 것으로 바꿨습니다` : `${where}을 이 구성에 붙였습니다`);
+    if (data) { applyCut(data); api('GET', `/api/scenes/${enc(state.route.scene)}/cuts`).then((found) => { state.data.sceneCuts = found.cuts; }).catch(() => {}); }
+  },
+  'shot-add': async (form) => {
+    const data = await run(() => api('PUT', cutPath('/shots'), { add: form.label.value.trim(), note: form.note.value.trim() }), '샷을 추가했습니다');
+    if (data) { form.reset(); applyCut(data); }
   },
   'add-file': async (form) => {
     const body = new FormData(form);

@@ -39,8 +39,8 @@ async def test_fetch_materials_downloads_anchor_video_and_sheets(service):
     anchor = next(i for i in detail["inputs"] if i["kind"] == "anchor")
     assert anchor["meta"]["width"] == 1280 and anchor["meta"]["height"] == 548
     assert detail["title"] == "창가에서 돌아본다"
-    assert detail["materials"]["shots"][0]["shot_size"] == "미디엄 클로즈업"
-    assert detail["materials"]["shots"][0]["summary"]["target_summary"]
+    assert detail["shots"][0]["shot_size"] == "미디엄 클로즈업"
+    assert detail["shots"][0]["summary"]["target_summary"]
     # 원본 영상은 그대로 쓰지 않고 블록아웃으로 바꿔 쓰므로 기본은 레퍼런스에서 빠져 있다.
     assert next(i for i in detail["inputs"] if i["kind"] == "previz")["use"] is False
     assert detail["mode_resolved"] == "i2v"

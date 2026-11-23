@@ -25,8 +25,14 @@ KIND_LABEL = {
 def infer_mode(data: dict[str, Any]) -> str:
     if data.get("mode") in ("i2v", "v2v"):
         return data["mode"]
-    has_video = any(i["kind"] in VIDEO_KINDS and i.get("use") for i in data["inputs"])
+    off = excluded_shots(data)
+    has_video = any(i["kind"] in VIDEO_KINDS and i.get("use") and i.get("shot") not in off for i in data["inputs"])
     return "v2v" if has_video else "i2v"
+
+
+def excluded_shots(data: dict[str, Any]) -> set[str]:
+    """작업자가 이번 생성에서 뺀 샷. 그 샷의 앵커와 영상은 레퍼런스에 넣지 않는다."""
+    return {s["label"] for s in data.get("shots") or [] if s.get("use") is False}
 
 
 def ordered_refs(data: dict[str, Any], mode: str | None = None) -> list[dict[str, Any]]:
@@ -37,15 +43,17 @@ def ordered_refs(data: dict[str, Any], mode: str | None = None) -> list[dict[str
       i2v: 캐릭터 시트 → 배경 → 앵커(샷 순서)
     """
     mode = mode or infer_mode(data)
-    usable = [i for i in data["inputs"] if i.get("use") and i.get("status") == "ready" and i.get("file")]
-    anchors = sorted(
-        (i for i in usable if i["kind"] in ANCHOR_KINDS),
-        key=lambda i: (int(i.get("shot_order") or 0), str(i.get("shot") or ""), i["id"]),
-    )
+    off = excluded_shots(data)
+    usable = [i for i in data["inputs"] if i.get("use") and i.get("status") == "ready" and i.get("file") and i.get("shot") not in off]
+
+    def by_shot(item: dict[str, Any]) -> tuple:
+        return int(item.get("shot_order") or 0), str(item.get("shot") or ""), item["id"]
+
+    anchors = sorted((i for i in usable if i["kind"] in ANCHOR_KINDS), key=by_shot)
     sheets = [i for i in usable if i["kind"] == "sheet"]
     backgrounds = [i for i in usable if i["kind"] == "background"]
     images = anchors + sheets + backgrounds if mode == "v2v" else sheets + backgrounds + anchors
-    videos = [i for i in usable if i["kind"] in VIDEO_KINDS] if mode == "v2v" else []
+    videos = sorted((i for i in usable if i["kind"] in VIDEO_KINDS), key=by_shot) if mode == "v2v" else []
 
     refs = []
     for index, item in enumerate(images, start=1):
@@ -104,14 +112,24 @@ def build_request(
         lines.append(f"- 콘티 길이: {data['runtime_seconds']}초")
 
     materials = data.get("materials") or {}
-    shots = materials.get("shots") or []
+    # 작업자가 짠 샷 구성. 순서가 곧 영상 안의 순서이고, 뺀 샷은 넣지 않는다.
+    shots = [s for s in data.get("shots") or [] if s.get("use") is not False]
+    foreign = [s for s in shots if int((s.get("origin") or {}).get("cut") or data["cut"]) != int(data["cut"])]
+    if foreign:
+        chain = " → ".join(f"C{int((s.get('origin') or {}).get('cut') or data['cut']):02d} 샷 {(s.get('origin') or {}).get('label') or s['label']}" for s in shots)
+        lines.append(f"- 이 생성은 여러 컷의 샷을 한 영상으로 잇는다: {chain}")
     if shots:
-        lines += ["", "## 콘티 (샷별)"]
+        lines += ["", "## 콘티 (샷별, 영상 안의 순서대로)"]
         for shot in shots:
             parts = [f"{label}: {shot[key]}" for key, label in CONTI_FIELDS if shot.get(key)]
             head = f"- 샷 {shot.get('label') or shot.get('display_code') or ''}".rstrip()
+            origin = shot.get("origin") or {}
+            if origin.get("cut") and int(origin["cut"]) != int(data["cut"]):
+                head += f" [원래 C{int(origin['cut']):02d}의 샷 {origin.get('label')}]"
             if shot.get("runtime_seconds"):
                 head += f" ({shot['runtime_seconds']}초)"
+            if shot.get("note"):
+                parts.append(f"작업자 메모: {shot['note']}")
             lines.append(head + (": " + " / ".join(parts) if parts else ""))
             summary = shot.get("summary") or {}
             for key, label in (("target_summary", "이 컷의 내용"), ("source_summary", "극적 맥락"), ("continuity_before", "앞 상황"), ("continuity_after", "뒤 상황")):

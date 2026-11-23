@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import shutil
 import time
 import uuid
@@ -15,7 +16,7 @@ from typing import Any, Callable
 
 import httpx
 
-from . import clis, d3d, media, mk, morphic, paths, pricing, prompts
+from . import clis, d3d, media, mk, morphic, paths, pricing, prompts, structure
 from .settings import EFFORTS, Settings
 from .store import RUNNING, Store, cut_label, cut_number, now_iso, summarize
 
@@ -186,22 +187,51 @@ class Service:
                 source["error"] = str(error)
         numbers = sorted({int(c["number"]) for c in remote_cuts} | set(records))
         by_number = {int(c["number"]): c for c in remote_cuts}
+        covered, whole = structure.scene_coverage(list(records.values()))
         cuts = []
         for number in numbers:
             record = records.get(number) or self.store.load(scene, number)
-            summary = summarize(record, busy=self._busy(scene, record["label"]))
+            busy = self._busy(scene, record["label"])
+            summary = summarize(record, busy=busy)
             remote = by_number.get(number)
             if remote:
                 summary["title"] = summary["title"] or remote.get("title") or ""
                 summary["runtime_seconds"] = summary["runtime_seconds"] or remote.get("runtime_seconds")
                 summary["shot_count"] = len(remote.get("variations", []))
                 summary["removed_from_conti"] = bool(remote.get("removed_from_conti"))
+                labels = [self._shot_label(v) for v in self._ordered_variations(remote)]
+            else:
+                labels = [structure.origin_of(record, s)[1] for s in record["shots"] if structure.is_own(record, s)]
+            # 샷마다 어느 테이크로 채택됐는지. 다른 컷의 작업에 묶여 채택된 샷도 여기서 보인다.
+            summary["shots"] = [{"label": label, "by": covered.get((number, label), [])} for label in labels]
+            done = sum(1 for shot in summary["shots"] if shot["by"])
+            if labels and number not in whole:
+                if done == len(labels):
+                    summary.update({"group": "picked", "status": "채택"})
+                    summary["steps"]["pick"] = "picked"
+                else:
+                    base = summarize({**record, "picked": []}, busy=busy)
+                    summary.update({"group": base["group"], "status": base["status"]})
+                    summary["steps"]["pick"] = "partial" if done else "none"
+                    if done and base["group"] not in ("running", "fail"):
+                        summary.update({"group": "partial", "status": f"일부 채택 {done}/{len(labels)}"})
             summary["thumb_url"] = self._thumb_url(record, summary)
             cuts.append(summary)
         counts: dict[str, int] = {}
         for item in cuts:
             counts[item["group"]] = counts.get(item["group"], 0) + 1
         return {"scene": scene, "title": title, "cuts": cuts, "counts": counts, "master_keyframe": source}
+
+    @staticmethod
+    def _shot_label(variation: dict[str, Any]) -> str:
+        return str(variation.get("label") or variation.get("display_code") or variation["id"])
+
+    @staticmethod
+    def _ordered_variations(remote: dict[str, Any]) -> list[dict[str, Any]]:
+        variations = list(remote.get("variations", []))
+        order = remote.get("view_order") or []
+        variations.sort(key=lambda v: order.index(v["id"]) if v["id"] in order else len(order))
+        return variations
 
     def _thumb_url(self, record: dict[str, Any], summary: dict[str, Any]) -> str | None:
         input_id = summary.get("thumb_input")
@@ -244,6 +274,16 @@ class Service:
             take["url"] = _file_url(scene, label, take["file"]) if take.get("file") else None
             take["diff"] = prompts.diff(previous_prompt, take["prompt_en"]) if previous_prompt else []
             previous_prompt = take["prompt_en"]
+        for take in record["takes"]:
+            take["picked"] = take["id"] in record["picked"]
+            take["covers_text"] = structure.covers_text(record, take)
+        for shot in record["shots"]:
+            origin_cut, origin_label = structure.origin_of(record, shot)
+            shot["own"] = origin_cut == record["cut"]
+            shot["manual"] = shot.get("origin") is None
+            shot["from"] = None if shot["own"] else f"{structure.cut_code(origin_cut)} 샷 {origin_label}"
+            shot["input_count"] = sum(1 for i in record["inputs"] if i.get("shot") == shot["label"])
+        record["next_covers"] = structure.covers_text(record, {"covers": structure.covers_for(record, refs)})
         drafts = record["drafts"]
         for index, draft in enumerate(drafts):
             draft["diff"] = prompts.diff(drafts[index - 1]["prompt_en"], draft["prompt_en"]) if index else []
@@ -312,12 +352,10 @@ class Service:
             remote = next((c for c in detail.get("cuts", []) if int(c["number"]) == number), None)
             if remote is None:
                 raise ServiceError(f"master-keyframe의 {scene}에 컷 {number}이 없습니다.", 404)
-            variations = list(remote.get("variations", []))
-            order = remote.get("view_order") or []
-            variations.sort(key=lambda v: order.index(v["id"]) if v["id"] in order else len(order))
+            variations = self._ordered_variations(remote)
             shots = []
             for index, variation in enumerate(variations):
-                label = variation.get("label") or variation.get("display_code") or variation["id"]
+                label = self._shot_label(variation)
                 resources = await client.variation_resources(variation["id"])
                 artifact_id, level = mk.pick_anchor(resources)
                 shot = {key: variation.get(key) for key, _ in prompts.CONTI_FIELDS}
@@ -397,17 +435,30 @@ class Service:
             data["runtime_seconds"] = remote.get("runtime_seconds") or data.get("runtime_seconds")
             data["materials"] = {
                 "fetched_at": now_iso(),
-                "shots": shots,
                 "characters": [{"character_id": c["character_id"], "relative_path": c["relative_path"]} for c in characters],
             }
+            # master-keyframe의 구성은 출발점이다. 작업자가 바꾼 순서·제외·가져온 샷은 그대로 두고 콘티만 새로 고친다.
+            dropped = [list(d) for d in data["dropped_shots"]]
+            for shot in shots:
+                key = (number, shot["label"])
+                known = next((s for s in data["shots"] if structure.is_own(data, s) and structure.origin_of(data, s) == key), None)
+                if known:
+                    known.update({k: v for k, v in shot.items() if k != "label"})
+                elif [number, shot["label"]] not in dropped:
+                    own = [i for i, s in enumerate(data["shots"]) if structure.is_own(data, s)]
+                    entry = {**shot, "origin": {"cut": number, "label": shot["label"], "variation_id": shot["variation_id"]}, "use": True}
+                    data["shots"].insert(own[-1] + 1 if own else len(data["shots"]), entry)
             for item in downloads:
                 content = item.pop("content")
                 ext = item.pop("ext")
+                if item.get("shot") and [number, item["shot"]] in dropped:
+                    continue
                 input_id = self.store.next_input_id(data)
                 name = f"{item['kind']}_{input_id}{ext}"
                 relative = self._write_input_file(scene, cut, name, content)
                 meta = media.info(self.store.resolve(scene, cut, relative))
                 self._add_input(data, file=relative, source="master-keyframe", meta=meta, **item)
+            structure.sync_order(data)
 
         self.store.mutate(scene, cut, apply)
         return self.cut(scene, cut)
@@ -461,6 +512,9 @@ class Service:
                 meta=media.info(target),
                 use=kind != "previz",
             )
+            if shot and not structure.find(data, shot):
+                data["shots"].append({"label": shot, "origin": None, "use": True, "note": ""})
+            structure.sync_order(data)
 
         self.store.mutate(scene, cut, apply)
         return self.cut(scene, cut)
@@ -484,6 +538,144 @@ class Service:
         if mode not in ("i2v", "v2v", ""):
             raise ServiceError("방식은 i2v 또는 v2v여야 합니다.")
         self.store.mutate(scene, cut, lambda data: data.update({"mode": mode}))
+        return self.cut(scene, cut)
+
+    # 샷 구성 ------------------------------------------------------------------
+    async def import_shot(
+        self,
+        scene: str,
+        cut: int | str,
+        *,
+        from_cut: int | str,
+        from_shot: str,
+        replace: str | None = None,
+        position: int | None = None,
+    ) -> dict[str, Any]:
+        """같은 씬의 다른 컷에서 샷을 가져온다.
+
+        replace가 없으면 새 샷으로 넣는다(앵커, 영상, 전처리 결과, 콘티까지). 앞 컷의 마지막 샷과 뒤 컷의 첫 샷을
+        한 영상으로 만들 때 쓴다. replace에 이 단위의 샷 이름을 주면 그 샷의 앵커샷만 가져온 것으로 바꾼다.
+        같은 구도인데 더 잘 나온 다른 컷의 앵커샷을 빌려 쓸 때 쓴다.
+        """
+        number = cut_number(cut)
+        source_number = cut_number(from_cut)
+        source = self.store.load(scene, source_number)
+        if not source["shots"] and self.settings.get("mk_url"):
+            await self.fetch_materials(scene, source_number)
+            source = self.store.load(scene, source_number)
+        wanted = str(from_shot).strip()
+        shot = structure.find(source, wanted) or next((s for s in source["shots"] if structure.origin_of(source, s)[1] == wanted), None)
+        if shot is None:
+            raise ServiceError(f"{scene} {cut_label(source_number)}에 샷 {wanted}이 없습니다. 그 컷의 자료를 먼저 가져와 주세요.", 404)
+        origin_cut, origin_label = structure.origin_of(source, shot)
+        where = f"{structure.cut_code(origin_cut)} 샷 {origin_label}"
+        items = [i for i in source["inputs"] if i.get("shot") == shot["label"] and i.get("status") == "ready" and i.get("file")]
+        target = self.store.load(scene, number)
+        if replace:
+            if structure.find(target, replace) is None:
+                raise ServiceError(f"이 컷에 샷 {replace}이 없습니다.", 404)
+            items = [i for i in items if i["kind"] in prompts.ANCHOR_KINDS]
+            if not items:
+                raise ServiceError(f"{where}에는 가져올 앵커샷이 없습니다.", 409)
+            if not any(i.get("use") for i in items):
+                items[-1] = {**items[-1], "use": True}
+            new_label = replace
+        else:
+            new_label = origin_label if origin_cut == number else f"{structure.cut_code(origin_cut)}-{origin_label}"
+            if structure.find(target, new_label):
+                raise ServiceError(f"{where}은 이미 이 컷에 있습니다.", 409)
+        sheets = [] if replace else [i for i in source["inputs"] if i["kind"] == "sheet" and i.get("status") == "ready" and i.get("file")]
+
+        def copy(data: dict[str, Any], item: dict[str, Any], **fields: Any) -> dict[str, Any]:
+            input_id = self.store.next_input_id(data)
+            relative = f"inputs/{item['kind']}_{input_id}{Path(item['file']).suffix}"
+            path = self.store.resolve(scene, number, relative)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(self.store.resolve(scene, source_number, item["file"]), path)
+            created = self._add_input(
+                data,
+                kind=item["kind"],
+                file=relative,
+                source=f"{where}에서 가져옴",
+                character_id=item.get("character_id"),
+                meta=dict(item.get("meta") or {}),
+                use=bool(item.get("use")),
+                borrowed={"cut": source_number, "input": item["id"]},
+                **fields,
+            )
+            created["morphic"] = item.get("morphic")  # 같은 파일이므로 Morphic에 다시 올리지 않는다
+            return created
+
+        def apply(data: dict[str, Any]) -> None:
+            if replace:
+                for item in data["inputs"]:
+                    if item.get("shot") == replace and item["kind"] in prompts.ANCHOR_KINDS:
+                        item["use"] = False
+            else:
+                entry = {k: v for k, v in shot.items() if k not in ("label", "origin", "use")}
+                variation_id = (shot.get("origin") or {}).get("variation_id") or shot.get("variation_id")
+                entry.update({"label": new_label, "origin": {"cut": origin_cut, "label": origin_label, "variation_id": variation_id}, "use": True})
+                index = len(data["shots"]) if position is None else max(0, min(int(position), len(data["shots"])))
+                data["shots"].insert(index, entry)
+                data["dropped_shots"] = [d for d in data["dropped_shots"] if list(d) != [origin_cut, origin_label]]
+            ids: dict[str, str] = {}
+            for item in items:
+                title = f"{prompts.KIND_LABEL[item['kind']]} {new_label} ← {where}" if replace else f"{item.get('title') or prompts.KIND_LABEL[item['kind']]} · {where}"
+                ids[item["id"]] = copy(data, item, title=title, shot=new_label, parent=ids.get(item.get("parent")))["id"]
+            have = {i.get("character_id") for i in data["inputs"] if i["kind"] == "sheet"}
+            for sheet in sheets:
+                if sheet.get("character_id") not in have:
+                    copy(data, sheet, title=sheet.get("title") or "캐릭터 시트")
+            structure.sync_order(data)
+
+        self.store.mutate(scene, number, apply)
+        return self.cut(scene, number)
+
+    def edit_shots(
+        self,
+        scene: str,
+        cut: int | str,
+        *,
+        order: list[str] | None = None,
+        use: dict[str, bool] | None = None,
+        remove: str | None = None,
+        add: str | None = None,
+        note: str = "",
+    ) -> dict[str, Any]:
+        """샷 구성을 바꾼다: 순서(order), 이번 생성에 넣을지(use), 지우기(remove), 빈 샷 추가(add)."""
+
+        def need(data: dict[str, Any], label: str) -> dict[str, Any]:
+            shot = structure.find(data, str(label))
+            if shot is None:
+                raise ServiceError(f"이 컷에 샷 {label}이 없습니다. 있는 샷: {', '.join(s['label'] for s in data['shots']) or '없음'}", 404)
+            return shot
+
+        def apply(data: dict[str, Any]) -> None:
+            if add:
+                label = str(add).strip()
+                if not label or structure.find(data, label):
+                    raise ServiceError(f"샷 이름이 비었거나 이미 있습니다: {label}", 409)
+                data["shots"].append({"label": label, "origin": None, "use": True, "note": note.strip()})
+            for label, flag in (use or {}).items():
+                need(data, label)["use"] = bool(flag)
+            if remove:
+                shot = need(data, remove)
+                if any(i.get("shot") == shot["label"] and i.get("status") in RUNNING for i in data["inputs"]):
+                    raise ServiceError("이 샷의 전처리가 진행 중이라 지울 수 없습니다.", 409)
+                data["shots"].remove(shot)
+                data["inputs"] = [i for i in data["inputs"] if i.get("shot") != shot["label"]]
+                if shot.get("origin") and structure.is_own(data, shot):
+                    # 자료를 다시 가져와도 되살아나지 않게 적어 둔다. 다시 쓰려면 이 컷에서 가져오기를 하면 된다.
+                    data["dropped_shots"].append(list(structure.origin_of(data, shot)))
+            if order is not None:
+                labels = [s["label"] for s in data["shots"]]
+                wanted = [str(label) for label in order]
+                if sorted(wanted) != sorted(labels):
+                    raise ServiceError(f"순서에는 지금 있는 샷을 빠짐없이 한 번씩 넣어야 합니다: {', '.join(labels)}")
+                data["shots"].sort(key=lambda s: wanted.index(s["label"]))
+            structure.sync_order(data)
+
+        self.store.mutate(scene, cut, apply)
         return self.cut(scene, cut)
 
     # 전처리 (depth-your-3d) --------------------------------------------------
@@ -861,6 +1053,7 @@ class Service:
                 "seconds": estimate["seconds"],
                 "aspect_ratio": morphic.ASPECT,
                 "refs": [{"tag": r["tag"], "input_id": r["input_id"], "title": r["title"]} for r in refs],
+                "covers": structure.covers_for(record, refs),
                 "project_id": project_id,
                 "project_name": self.settings.get("morphic_project_name"),
                 "idempotency_key": uuid.uuid4().hex,
@@ -996,20 +1189,40 @@ class Service:
         return resumed
 
     # 채택, 메모 --------------------------------------------------------------
-    def pick(self, scene: str, cut: int | str, take_id: str | None) -> dict[str, Any]:
+    def pick(self, scene: str, cut: int | str, take_id: str | None, on: bool = True) -> dict[str, Any]:
+        """테이크를 채택하거나(on) 채택을 푼다. 한 작업 단위에서 담은 샷이 겹치지 않는 테이크는 함께 채택할 수 있다.
+
+        같은 샷을 담은 테이크가 이미 채택돼 있으면 그 채택을 풀고 바꾼다. take_id가 None이면 모두 푼다.
+        """
+        replaced: list[str] = []
+
         def apply(data: dict[str, Any]) -> None:
             if take_id is None:
-                data["picked"] = None
+                data["picked"] = []
                 return
             take = next((t for t in data["takes"] if t["id"] == take_id), None)
             if take is None:
                 raise ServiceError(f"없는 테이크입니다: {take_id}", 404)
+            if not on:
+                data["picked"] = [p for p in data["picked"] if p != take_id]
+                return
             if take["status"] != "done":
                 raise ServiceError("완료된 테이크만 채택할 수 있습니다.", 409)
-            data["picked"] = take_id
+            keep = []
+            for other_id in data["picked"]:
+                other = next((t for t in data["takes"] if t["id"] == other_id), None)
+                if other is None or other_id == take_id:
+                    continue
+                if structure.overlaps(data, take, other):
+                    replaced.append(other_id)
+                else:
+                    keep.append(other_id)
+            data["picked"] = keep + [take_id]
 
         self.store.mutate(scene, cut, apply)
-        return self.cut(scene, cut)
+        result = self.cut(scene, cut)
+        result["pick_replaced"] = replaced
+        return result
 
     def memo(self, scene: str, cut: int | str, take_id: str, text: str) -> dict[str, Any]:
         def apply(data: dict[str, Any]) -> None:
@@ -1022,95 +1235,120 @@ class Service:
         return self.cut(scene, cut)
 
     # 씬 이어보기, 내보내기 ----------------------------------------------------
-    def _reel_take(self, record: dict[str, Any], *, include_unpicked: bool = True) -> dict[str, Any] | None:
-        """이 컷에서 이어 볼 테이크: 채택본, 없으면 완료된 것 가운데 가장 최근."""
-        done = [t for t in record["takes"] if t["status"] == "done" and t.get("file")]
-        picked = next((t for t in done if t["id"] == record.get("picked")), None)
-        if picked or not include_unpicked:
-            return picked
-        return done[-1] if done else None
-
     def export_dir(self, scene: str) -> Path:
         return Path(self.settings.get("work_dir")) / "exports" / paths.safe_name(scene)
 
     def reel(self, scene: str) -> dict[str, Any]:
-        """씬의 컷을 순서대로 이어 볼 목록. 컷마다 지금 보여 줄 테이크와 바꿔 끼워 볼 수 있는 테이크를 준다."""
-        cuts = []
+        """씬을 순서대로 이어 볼 목록. 한 칸은 테이크 하나이고, 그 테이크가 담은 샷(컷 전체일 수도, 몇 샷일 수도)을 나타낸다."""
+        records = self.store.list_cuts(scene)
+        covered, _ = structure.scene_coverage(records)
+        conflicts = [f"{structure.cut_code(cut)} 샷 {label}: {', '.join(by)}에 모두 들어 있습니다" for (cut, label), by in sorted(covered.items()) if len(by) > 1]
+        segments = []
         total = 0.0
-        for record in self.store.list_cuts(scene):
+        for record in records:
             label = record["label"]
-            shown = self._reel_take(record)
-            takes = [
-                {
-                    "id": t["id"],
-                    "url": _file_url(scene, label, t["file"]),
-                    "seconds": (t.get("meta") or {}).get("duration") or t.get("seconds"),
-                    "resolution": t.get("resolution"),
-                    "memo": t.get("memo") or "",
-                    "picked": t["id"] == record.get("picked"),
-                }
-                for t in record["takes"]
-                if t["status"] == "done" and t.get("file")
-            ]
-            if shown:
-                total += float(next(t for t in takes if t["id"] == shown["id"])["seconds"] or 0)
-            cuts.append(
-                {
-                    "cut": record["cut"],
-                    "label": label,
-                    "title": record.get("title") or "",
-                    "picked": record.get("picked"),
-                    "take": shown["id"] if shown else None,
-                    "takes": takes,
-                    "running": any(t["status"] in RUNNING for t in record["takes"]),
-                }
-            )
+            running = any(t["status"] in RUNNING for t in record["takes"])
+            base = {"cut": record["cut"], "label": label, "title": record.get("title") or "", "running": running}
+            done = [t for t in record["takes"] if t["status"] == "done" and t.get("file")]
+            elsewhere = structure.covered_elsewhere(record, covered)
+            chosen = structure.chosen_takes(record, include_unpicked=True, elsewhere=elsewhere)
+            if not chosen:
+                # 샷이 모두 다른 컷의 채택본에 담겼으면 빈 칸도 두지 않는다.
+                if not structure.done_elsewhere(record, elsewhere):
+                    segments.append({**base, "key": label, "name": label, "picked": False, "take": None, "takes": []})
+                continue
+            for take in chosen:
+                # 바꿔 끼워 볼 수 있는 것은 같은 샷을 담은 테이크뿐이다.
+                takes = [
+                    {
+                        "id": t["id"],
+                        "url": _file_url(scene, label, t["file"]),
+                        "seconds": (t.get("meta") or {}).get("duration") or t.get("seconds"),
+                        "resolution": t.get("resolution"),
+                        "memo": t.get("memo") or "",
+                        "picked": t["id"] in record["picked"],
+                    }
+                    for t in done
+                    if structure.same_cover(record, t, take)
+                ]
+                total += float(next(t for t in takes if t["id"] == take["id"])["seconds"] or 0)
+                segments.append(
+                    {
+                        **base,
+                        "key": f"{label}:{structure.export_stem(record, take)}",
+                        "name": structure.covers_text(record, take),
+                        "picked": take["id"] in record["picked"],
+                        "take": take["id"],
+                        "takes": takes,
+                    }
+                )
         folder = self.export_dir(scene)
         return {
             "scene": scene,
-            "cuts": cuts,
-            "playable": sum(1 for c in cuts if c["take"]),
-            "picked": sum(1 for c in cuts if c["picked"]),
+            "cuts": segments,
+            "playable": sum(1 for s in segments if s["take"]),
+            "picked": sum(1 for s in segments if s["picked"]),
             "seconds": round(total, 1),
+            "conflicts": conflicts,
             "export_folder": str(folder),
             "exported": folder.is_dir() and any(folder.glob("*.mp4")),
         }
 
     def export_scene(self, scene: str, *, joined: bool = False, include_unpicked: bool = False) -> dict[str, Any]:
-        """채택본을 컷 순서대로 한 폴더에 모은다. 편집 프로그램에 그대로 끌어다 놓을 수 있게 이름을 <씬>_C##.mp4로 고정한다.
+        """채택본을 순서대로 한 폴더에 모은다. 편집 프로그램에 이름순으로 끌어다 놓으면 순서대로 들어간다.
 
-        이름이 고정이라 채택을 바꾸고 다시 내보내면 같은 파일이 바뀌고, 편집 프로그램의 프로젝트도 따라 바뀐다.
+        이름은 테이크가 담은 샷을 따른다: 컷 전체면 <씬>_C03.mp4, 몇 샷이면 <씬>_C01AB.mp4, 컷을 넘으면 <씬>_C01C-C02A.mp4.
+        테이크 번호는 이름에 넣지 않는다. 채택을 바꾸고 다시 내보내면 같은 파일이 바뀌어 편집 프로젝트가 따라온다.
         """
         prefix = paths.safe_name(scene)
         folder = self.export_dir(scene)
         files: list[dict[str, Any]] = []
         sources: list[Path] = []
         skipped: list[str] = []
-        for record in self.store.list_cuts(scene):
-            take = self._reel_take(record, include_unpicked=include_unpicked)
-            source = self.store.resolve(scene, record["label"], take["file"]) if take else None
-            if source is None or not source.is_file():
-                skipped.append(record["label"])
+        records = self.store.list_cuts(scene)
+        covered, _ = structure.scene_coverage(records)
+        for record in records:
+            elsewhere = structure.covered_elsewhere(record, covered)
+            chosen = []
+            for take in structure.chosen_takes(record, include_unpicked=include_unpicked, elsewhere=elsewhere):
+                source = self.store.resolve(scene, record["label"], take["file"])
+                if source.is_file():
+                    chosen.append((take, source))
+            if not chosen:
+                if not structure.done_elsewhere(record, elsewhere):
+                    skipped.append(record["label"])
                 continue
-            sources.append(source)
-            files.append(
-                {
-                    "cut": record["label"],
-                    "take": take["id"],
-                    "picked": take["id"] == record.get("picked"),
-                    "name": f"{prefix}_{record['label']}{source.suffix.lower()}",
-                }
-            )
+            for take, source in chosen:
+                name = f"{prefix}_{structure.export_stem(record, take)}{source.suffix.lower()}"
+                if any(item["name"] == name for item in files):
+                    name = f"{prefix}_{structure.export_stem(record, take)}_{take['id']}{source.suffix.lower()}"
+                sources.append(source)
+                files.append(
+                    {
+                        "cut": record["label"],
+                        "covers": structure.covers_text(record, take),
+                        "take": take["id"],
+                        "picked": take["id"] in record["picked"],
+                        "name": name,
+                    }
+                )
         if not files:
             hint = "" if include_unpicked else " 채택 전인 컷도 넣으려면 '채택 안 된 컷은 최신 테이크로'를 켜 주세요."
             raise ServiceError(f"{scene}에 내보낼 영상이 없습니다. 먼저 테이크를 채택해 주세요.{hint}", 409, skipped=skipped)
 
         folder.mkdir(parents=True, exist_ok=True)
+        manifest = folder / ".shadow-helper-export.json"
+        try:
+            before = set(json.loads(manifest.read_text(encoding="utf-8")).get("files") or [])
+        except (OSError, ValueError):
+            before = set()
         wanted = {item["name"] for item in files}
+        joined_name = f"{prefix}_joined.mp4"
         removed = []
         for old in folder.iterdir():
-            # 이 기능이 만든 컷 파일만 정리한다. 작업자가 넣어 둔 다른 파일은 건드리지 않는다.
-            if old.is_file() and old.name not in wanted and old.name.startswith(f"{prefix}_C") and old.stem[len(prefix) + 2 :].isdigit():
+            # 이 기능이 만든 파일만 정리한다. 작업자가 넣어 둔 다른 파일은 건드리지 않는다.
+            legacy = old.name.startswith(f"{prefix}_C") and old.stem[len(prefix) + 2 :].isdigit()
+            if old.is_file() and old.name not in wanted and old.name != joined_name and (old.name in before or legacy):
                 old.unlink()
                 removed.append(old.name)
         for item, source in zip(files, sources):
@@ -1129,7 +1367,7 @@ class Service:
             "joined": None,
             "join_error": None,
         }
-        joined_file = folder / f"{prefix}_joined.mp4"
+        joined_file = folder / joined_name
         if joined:
             try:
                 media.join([Path(item["path"]) for item in files], joined_file)
@@ -1137,11 +1375,12 @@ class Service:
             except media.JoinError as error:
                 result["join_error"] = str(error)
         elif joined_file.exists():
-            # 컷 구성이 바뀌었을 수 있으니 예전에 이어 붙인 파일을 남겨 두지 않는다.
+            # 구성이 바뀌었을 수 있으니 예전에 이어 붙인 파일을 남겨 두지 않는다.
             joined_file.unlink()
             removed.append(joined_file.name)
+        manifest.write_text(json.dumps({"files": sorted(wanted)}, ensure_ascii=False), encoding="utf-8")
         lines = [f"{scene} 내보내기 {now_iso()}", ""]
-        lines += [f"{item['name']}\t{item['take']}\t{'채택' if item['picked'] else '채택 전(최신 테이크)'}" for item in files]
+        lines += [f"{item['name']}\t{item['covers']}\t{item['take']}\t{'채택' if item['picked'] else '채택 전(최신 테이크)'}" for item in files]
         if skipped:
             lines += ["", "빠진 컷: " + ", ".join(skipped)]
         (folder / f"{prefix}_목록.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -1154,7 +1393,7 @@ class Service:
             if scene and record["scene"] != scene:
                 continue
             for take in record["takes"]:
-                state = "picked" if record.get("picked") == take["id"] else take["status"]
+                state = "picked" if take["id"] in record["picked"] else take["status"]
                 rows.append(
                     {
                         "scene": record["scene"],

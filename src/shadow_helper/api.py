@@ -63,6 +63,21 @@ class GenerateBody(BaseModel):
     force_refs: bool = False
 
 
+class ImportShotBody(BaseModel):
+    from_cut: int | str
+    from_shot: str
+    replace: str | None = None
+    position: int | None = None
+
+
+class ShotsBody(BaseModel):
+    order: list[str] | None = None
+    use: dict[str, bool] | None = None
+    remove: str | None = None
+    add: str | None = None
+    note: str = ""
+
+
 class ExportBody(BaseModel):
     joined: bool = False
     include_unpicked: bool = False
@@ -189,7 +204,15 @@ def create_app(service: Service) -> FastAPI:
 
     @app.put("/api/cuts/{scene}/{cut}/pick")
     async def pick(scene: str, cut: str, body: dict[str, Any]):
-        return service.pick(scene, cut, body.get("take"))
+        return service.pick(scene, cut, body.get("take"), bool(body.get("on", True)))
+
+    @app.post("/api/cuts/{scene}/{cut}/shots/import")
+    async def import_shot(scene: str, cut: str, body: ImportShotBody):
+        return await service.import_shot(scene, cut, **body.model_dump())
+
+    @app.put("/api/cuts/{scene}/{cut}/shots")
+    async def edit_shots(scene: str, cut: str, body: ShotsBody):
+        return service.edit_shots(scene, cut, **body.model_dump())
 
     @app.put("/api/cuts/{scene}/{cut}/takes/{take}/memo")
     async def memo(scene: str, cut: str, take: str, body: dict[str, Any]):

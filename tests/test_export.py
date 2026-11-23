@@ -50,10 +50,10 @@ def scene(service):
 def test_reel_plays_picked_takes_and_falls_back_to_the_latest(scene):
     reel = scene.reel("S17")
     assert [(c["label"], c["take"], c["picked"]) for c in reel["cuts"]] == [
-        ("C01", "T2", "T2"),
-        ("C02", "T1", None),
-        ("C03", None, None),
-        ("C05", "T1", "T1"),
+        ("C01", "T2", True),
+        ("C02", "T1", False),
+        ("C03", None, False),
+        ("C05", "T1", True),
     ]
     assert reel["playable"] == 3 and reel["picked"] == 2 and reel["seconds"] == 12.0
     # 이어 보다가 다른 테이크로 바꿔 끼워 볼 수 있게 컷의 완료된 테이크를 모두 준다.
@@ -69,7 +69,7 @@ def test_export_collects_picked_takes_under_stable_names(scene):
     assert [(f["name"], f["take"]) for f in result["files"]] == [("S17_C01.mp4", "T2"), ("S17_C05.mp4", "T1")]
     assert result["skipped"] == ["C02", "C03"]
     assert (folder / "S17_C01.mp4").read_bytes() == fakes.clip("clip_gray.mp4")
-    assert "S17_C01.mp4\tT2\t채택" in (folder / "S17_목록.txt").read_text(encoding="utf-8")
+    assert "S17_C01.mp4\tC01\tT2\t채택" in (folder / "S17_목록.txt").read_text(encoding="utf-8")
     assert scene.reel("S17")["exported"] is True
 
     # 채택을 바꾸고 다시 내보내면 같은 이름의 파일이 바뀐다. 편집 프로그램의 프로젝트가 그대로 따라온다.
@@ -87,7 +87,7 @@ def test_export_removes_cuts_that_are_no_longer_picked_but_keeps_other_files(sce
 
     result = scene.export_scene("S17")
     assert result["removed"] == ["S17_C02.mp4"]
-    assert sorted(p.name for p in folder.iterdir()) == ["S17_C01.mp4", "S17_C02_편집본.mp4", "S17_C05.mp4", "S17_목록.txt", "내가 넣은 음악.wav"]
+    assert sorted(p.name for p in folder.iterdir()) == [".shadow-helper-export.json", "S17_C01.mp4", "S17_C02_편집본.mp4", "S17_C05.mp4", "S17_목록.txt", "내가 넣은 음악.wav"]
 
 
 def test_export_with_nothing_picked_says_what_to_do(service):

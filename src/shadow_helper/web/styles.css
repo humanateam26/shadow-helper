@@ -171,6 +171,16 @@ input[type="checkbox"], input[type="radio"] { width: 18px; height: 18px; accent-
 .check { display: inline-flex; align-items: center; gap: 8px; min-height: 32px; cursor: pointer; font-size: 13px; color: var(--text); font-weight: 400; }
 .versions { display: flex; flex-wrap: wrap; gap: 6px; }
 
+/* 샷 구성 */
+.shotlist { display: flex; flex-direction: column; gap: 6px; }
+.shotrow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--ground); }
+.shotrow.off { opacity: 0.6; }
+.shotchips { display: flex; flex-wrap: wrap; gap: 4px; }
+.shotchip { font-family: var(--mono); font-size: 11px; padding: 1px 7px; border-radius: 4px; border: 1px solid var(--line); color: var(--dim); }
+.shotchip.on { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+.status.partial { border-color: var(--accent); color: var(--accent); }
+.steps i.partial { background: linear-gradient(90deg, var(--accent) 50%, var(--line) 50%); }
+
 /* 씬 이어보기 */
 .reel-player { max-height: 62vh; margin: 0 auto; width: 100%; }
 .strip { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }

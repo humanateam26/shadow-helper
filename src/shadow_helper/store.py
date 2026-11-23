@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from . import paths
+from . import paths, structure
 
 RUNNING = ("queued", "running")
 
@@ -45,10 +45,12 @@ def new_cut(scene: str, cut: int | str) -> dict[str, Any]:
         "runtime_seconds": None,
         "mode": "",
         "materials": None,
+        "shots": [],
+        "dropped_shots": [],
         "inputs": [],
         "drafts": [],
         "takes": [],
-        "picked": None,
+        "picked": [],
         "updated_at": now_iso(),
     }
 
@@ -89,8 +91,10 @@ class Store:
                 return new_cut(scene, cut)
             data = json.loads(file.read_text(encoding="utf-8"))
         base = new_cut(scene, cut)
+        if "shots" not in data:
+            base["shots"] = None  # 옛 기록: materials.shots에서 옮겨 온다
         base.update(data)
-        return base
+        return structure.migrate(base)
 
     def list_scenes(self) -> list[str]:
         return sorted(p.name for p in self.root().iterdir() if p.is_dir())
@@ -148,7 +152,7 @@ def summarize(data: dict[str, Any], *, busy: bool = False) -> dict[str, Any]:
     gen_running = any(take["status"] in RUNNING for take in takes)
     done_takes = [take for take in takes if take["status"] == "done"]
     last_failed = bool(takes) and takes[-1]["status"] == "failed"
-    picked = data.get("picked")
+    picked = data.get("picked") or []
 
     def step(done: bool, running: bool = False, failed: bool = False) -> str:
         if running:
@@ -179,7 +183,7 @@ def summarize(data: dict[str, Any], *, busy: bool = False) -> dict[str, Any]:
         group, status = "idle", "미착수"
 
     latest_done = done_takes[-1] if done_takes else None
-    shown = next((t for t in takes if t["id"] == picked), None) or latest_done
+    shown = next((t for t in takes if t["id"] in picked), None) or latest_done
     return {
         "scene": data["scene"],
         "cut": data["cut"],

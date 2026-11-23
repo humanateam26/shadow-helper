@@ -28,6 +28,7 @@ BASE = f"http://127.0.0.1:{PORT}"
 
 INSTRUCTIONS = """SHADOW Helper: Seedance 2.5 2D 애니메이션 작업(자료 → 전처리 → 프롬프트 → 생성 → 채택)을 컷 단위로 진행한다.
 순서: status → list_cuts → fetch_materials → prep(업스케일·블록아웃) → wait → 프롬프트 초안 → estimate → generate → wait → review_take.
+한 번에 생성할 샷은 작업자가 정한다(edit_shots): 컷의 일부 샷만, 또는 다른 컷의 샷을 붙여서. 테이크는 담은 샷을 기록하고 채택도 그 단위다.
 씬의 채택본을 편집 프로그램으로 넘길 때는 export_scene.
 프롬프트 초안은 두 가지 중 하나로 만든다. (1) get_brief로 스킬 파일 경로와 요청문을 받아 직접 스킬을 읽고 쓴 뒤 save_draft, (2) draft_with_cli로 작업자 PC의 CLI에 맡긴다.
 수정 요청도 같다: 고친 프롬프트를 save_draft(instruction=요청 내용)로 저장하면 새 버전이 되고 앱에서 바뀐 부분이 보인다.
@@ -160,7 +161,8 @@ def _cut_view(data: dict[str, Any], *, prompts: bool = False) -> dict[str, Any]:
             "file": full(take.get("file")),
             "memo": take.get("memo"),
             "error": take.get("error"),
-            "picked": data.get("picked") == take["id"],
+            "picked": take["id"] in (data.get("picked") or []),
+            "covers": take.get("covers_text"),
         }
         if prompts:
             entry["prompt_en"] = take.get("prompt_en")
@@ -175,6 +177,11 @@ def _cut_view(data: dict[str, Any], *, prompts: bool = False) -> dict[str, Any]:
         "conti_seconds": data.get("runtime_seconds"),
         "folder": folder,  # inputs[].file, takes[].file은 이 폴더 기준
         "morphic_project": (data.get("project") or {}).get("name"),
+        "shots": [
+            {"label": s["label"], "from": s.get("from") or ("직접 추가" if s.get("manual") else None), "use": s.get("use") is not False, "inputs": s.get("input_count")}
+            for s in data.get("shots") or []
+        ],
+        "next_take_covers": data.get("next_covers"),
         "inputs": inputs,
         "reference_order": [f"{r['tag']}={r['title']}" for r in data.get("refs", [])],
         "drafts": drafts,
@@ -186,7 +193,8 @@ def _cut_view(data: dict[str, Any], *, prompts: bool = False) -> dict[str, Any]:
         latest = data["drafts"][-1]
         view["latest_draft"] = {"version": latest["version"], "prompt_en": latest["prompt_en"], "prompt_ko": latest.get("prompt_ko")}
     if prompts:
-        view["conti"] = (data.get("materials") or {}).get("shots")
+        keep = {"label", "runtime_seconds", "summary", "note", "shot_size", "lens", "camera_position", "movement", "directing_point", "dof", "primary_focus", "focus_planes", "focus_transition", "focus_purpose"}
+        view["conti"] = [{k: v for k, v in s.items() if k in keep} for s in data.get("shots") or [] if s.get("use") is not False]
     return _clean(view)
 
 
@@ -232,7 +240,16 @@ async def list_cuts(scene: str) -> str:
     """씬의 컷 목록과 컷별 진행 상태. scene 예: "S17"."""
     data = await _call("GET", f"/api/scenes/{scene}/cuts")
     cuts = [
-        {"cut": c["label"], "title": c.get("title"), "status": c["status"], "takes": c["take_count"], "picked": c.get("picked"), "seconds": c.get("runtime_seconds")}
+        {
+            "cut": c["label"],
+            "title": c.get("title"),
+            "status": c["status"],
+            "takes": c["take_count"],
+            "picked": c.get("picked"),
+            "seconds": c.get("runtime_seconds"),
+            # 샷마다 어느 테이크로 채택됐는지. 비어 있으면 아직 채택 전.
+            "shots": {s["label"]: ", ".join(s["by"]) or None for s in c.get("shots") or []} or None,
+        }
         for c in data["cuts"]
     ]
     return _out({"scene": scene, "title": data.get("title"), "counts": data["counts"], "cuts": cuts, "master_keyframe_error": data["master_keyframe"].get("error")})
@@ -269,6 +286,38 @@ async def update_cut(scene: str, cut: int, input_id: str = "", use: bool | None 
         data = await _call("PUT", _path(scene, cut, "/mode"), body={"mode": "" if mode == "auto" else mode})
     if data is None:
         raise ValueError("바꿀 내용이 없습니다. input_id와 use/remove, 또는 mode를 주세요.")
+    return _dump(_cut_view(data))
+
+
+@mcp.tool(structured_output=False)
+async def edit_shots(
+    scene: str,
+    cut: int,
+    import_cut: int | None = None,
+    import_shot: str = "",
+    as_anchor_of: str = "",
+    order: list[str] | None = None,
+    include: list[str] | None = None,
+    exclude: list[str] | None = None,
+    remove: str = "",
+    add: str = "",
+    note: str = "",
+) -> str:
+    """한 번에 생성할 샷 구성을 바꾼다. master-keyframe의 컷·샷 구성은 출발점일 뿐이고 작업자가 자유롭게 짠다.
+    - 다른 컷의 샷을 붙이기(컷을 넘는 멀티컷): import_cut=2, import_shot="A" → 이 컷 끝에 "C02-A" 샷이 생기고 앵커·영상·콘티가 따라온다.
+    - 다른 컷의 앵커샷 빌려 쓰기: import_cut=5, import_shot="B", as_anchor_of="A" → 이 컷 샷 A의 앵커만 바뀐다.
+    - 싱글컷으로 만들기: exclude=["B","C"] (다시 넣으려면 include). 순서 바꾸기: order=[모든 샷 이름]. 지우기: remove. 빈 샷 추가: add(+note).
+    테이크는 생성할 때 포함된 샷을 기록하고(get_cut의 takes[].covers), 채택도 그 샷 단위로 한다."""
+    data = None
+    if import_cut is not None:
+        body = {"from_cut": import_cut, "from_shot": import_shot, "replace": as_anchor_of or None}
+        data = await _call("POST", _path(scene, cut, "/shots/import"), body=body)
+    use = {**{label: True for label in include or []}, **{label: False for label in exclude or []}}
+    if order is not None or use or remove or add:
+        body = {"order": order, "use": use or None, "remove": remove or None, "add": add or None, "note": note}
+        data = await _call("PUT", _path(scene, cut, "/shots"), body=body)
+    if data is None:
+        raise ValueError("바꿀 내용을 주세요: import_cut+import_shot, order, include, exclude, remove, add 중 하나.")
     return _dump(_cut_view(data))
 
 
@@ -340,12 +389,13 @@ async def generate(scene: str, cut: int, confirmed_credits: int, draft_version: 
 
 @mcp.tool(structured_output=False)
 async def review_take(scene: str, cut: int, take: str, pick: bool | None = None, memo: str | None = None) -> str:
-    """테이크를 채택(pick=true)하거나 채택을 풀고(pick=false), 메모를 남긴다."""
+    """테이크를 채택(pick=true)하거나 채택을 풀고(pick=false), 메모를 남긴다.
+    한 컷에서 담은 샷이 겹치지 않는 테이크는 함께 채택된다(샷 A만 담은 T1과 샷 B만 담은 T2). 같은 샷을 담은 채택본이 있으면 바뀐다."""
     data = None
     if memo is not None:
         data = await _call("PUT", _path(scene, cut, f"/takes/{take}/memo"), body={"text": memo})
     if pick is not None:
-        data = await _call("PUT", _path(scene, cut, "/pick"), body={"take": take if pick else None})
+        data = await _call("PUT", _path(scene, cut, "/pick"), body={"take": take, "on": bool(pick)})
     if data is None:
         raise ValueError("pick 또는 memo를 주세요.")
     return _dump(_cut_view(data))
