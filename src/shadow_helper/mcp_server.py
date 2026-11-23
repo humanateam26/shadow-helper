@@ -1,0 +1,401 @@
+"""에이전트(Claude, ChatGPT/Codex 등)용 MCP 서버. `shadow-helper-mcp`로 실행한다(stdio).
+
+여기에는 로직이 없다. 앱이 쓰는 것과 같은 로컬 REST API를 부르기만 한다. 그래서 대화로 한 일과
+앱 화면에서 한 일이 같은 기록에 쌓인다. 앱이 꺼져 있으면 백그라운드로 켠다.
+
+도구 설명과 응답은 짧게 유지한다. 대화 컨텍스트를 아끼기 위해서다.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import subprocess
+import sys
+import time
+import webbrowser
+from typing import Any
+
+import httpx
+from mcp.server.fastmcp import FastMCP
+
+from . import paths
+
+PORT = int(os.environ.get("SHADOW_HELPER_PORT", "8765"))
+BASE = f"http://127.0.0.1:{PORT}"
+
+INSTRUCTIONS = """SHADOW Helper: Seedance 2.5 2D 애니메이션 작업(자료 → 전처리 → 프롬프트 → 생성 → 채택)을 컷 단위로 진행한다.
+순서: status → list_cuts → fetch_materials → prep(업스케일·블록아웃) → wait → 프롬프트 초안 → estimate → generate → wait → review_take.
+프롬프트 초안은 두 가지 중 하나로 만든다. (1) get_brief로 스킬 파일 경로와 요청문을 받아 직접 스킬을 읽고 쓴 뒤 save_draft, (2) draft_with_cli로 작업자 PC의 CLI에 맡긴다.
+수정 요청도 같다: 고친 프롬프트를 save_draft(instruction=요청 내용)로 저장하면 새 버전이 되고 앱에서 바뀐 부분이 보인다.
+generate는 조직 크레딧을 쓴다. estimate의 total을 사용자에게 보여 주고 명확한 동의를 받은 뒤에만 호출한다.
+Morphic 프로젝트는 작업자 본인 것만 쓴다. 프로젝트를 바꾸는 요청은 앱에서 작업자가 확정해야 반영된다."""
+
+logging.getLogger("httpx").setLevel(logging.WARNING)
+mcp = FastMCP("shadow-helper", instructions=INSTRUCTIONS, log_level="WARNING")
+
+
+# 앱(백엔드) 연결 ---------------------------------------------------------------
+async def _alive(client: httpx.AsyncClient) -> bool:
+    try:
+        return (await client.get("/api/header", timeout=2.0)).status_code == 200
+    except httpx.HTTPError:
+        return False
+
+
+def _start_app() -> None:
+    """앱을 이 MCP 프로세스와 따로 살게 켠다. 대화가 끝나도 생성 확인이 이어지게 하기 위해서다."""
+    log = paths.home_dir() / "app.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    command = [sys.executable, "-m", "shadow_helper", "--no-browser", "--port", str(PORT)]
+    with open(log, "ab") as out:
+        options: dict[str, Any] = {"stdin": subprocess.DEVNULL, "stdout": out, "stderr": out}
+        if os.name != "nt":
+            subprocess.Popen(command, start_new_session=True, **options)  # noqa: S603
+            return
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS | subprocess.CREATE_NO_WINDOW
+        try:
+            # uv 같은 실행기는 자식을 작업 개체로 묶어 함께 끝낸다. 가능하면 거기서 빠져나온다.
+            subprocess.Popen(command, creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB, **options)  # noqa: S603
+        except OSError:
+            subprocess.Popen(command, creationflags=flags, **options)  # noqa: S603
+
+
+async def _client() -> httpx.AsyncClient:
+    client = httpx.AsyncClient(base_url=BASE, timeout=httpx.Timeout(120.0, connect=5.0))
+    if await _alive(client):
+        return client
+    _start_app()
+    deadline = time.monotonic() + 25
+    while time.monotonic() < deadline:
+        await asyncio.sleep(0.5)
+        if await _alive(client):
+            return client
+    await client.aclose()
+    raise RuntimeError(f"SHADOW Helper 앱을 켜지 못했습니다. 로그: {paths.home_dir() / 'app.log'}")
+
+
+async def _call(method: str, path: str, *, params: dict | None = None, body: Any = None) -> Any:
+    client = await _client()
+    try:
+        params = {k: v for k, v in (params or {}).items() if v is not None and v != ""}
+        response = await client.request(method, path, params=params, json=body)
+    finally:
+        await client.aclose()
+    if response.status_code >= 400:
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = {"detail": response.text[:300]}
+        detail = payload.pop("detail", "요청이 실패했습니다.")
+        extra = f" {_dump(payload)}" if payload else ""
+        raise RuntimeError(f"{detail}{extra}")
+    return response.json()
+
+
+def _dump(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _clean(value: Any) -> Any:
+    """빈 값은 응답에서 뺀다."""
+    if isinstance(value, dict):
+        return {k: _clean(v) for k, v in value.items() if v not in (None, "", [], {})}
+    if isinstance(value, list):
+        return [_clean(v) for v in value]
+    return value
+
+
+def _path(scene: str, cut: int | str, tail: str = "") -> str:
+    return f"/api/cuts/{scene}/{cut}{tail}"
+
+
+def _cut_view(data: dict[str, Any], *, prompts: bool = False) -> dict[str, Any]:
+    """컷 기록에서 대화에 필요한 것만 추린다."""
+    folder = data.get("folder", "")
+
+    def full(file: str | None) -> str | None:
+        return file  # folder 기준 상대 경로. 응답을 짧게 하려고 전체 경로를 반복하지 않는다.
+
+    inputs = []
+    for item in data["inputs"]:
+        meta = item.get("meta") or {}
+        size = f"{meta['width']}x{meta['height']}" if meta.get("width") else None
+        job = item.get("job") or {}
+        inputs.append(
+            {
+                "id": item["id"],
+                "kind": item["kind"],
+                "title": item.get("title"),
+                "shot": item.get("shot"),
+                "character": item.get("character_id"),
+                "status": item.get("status"),
+                "stage": job.get("stage") if item.get("status") in ("queued", "running") else None,
+                "progress": job.get("progress") if item.get("status") in ("queued", "running") else None,
+                "use": item.get("use"),
+                "tag": item.get("tag"),
+                "size": size,
+                "seconds": meta.get("duration"),
+                "file": full(item.get("file")),
+                "error": item.get("error"),
+            }
+        )
+    drafts = [
+        {"version": d["version"], "source": d.get("source"), "by": d.get("cli"), "instruction": d.get("instruction"), "seconds": d.get("seconds"), "at": d.get("created_at")}
+        for d in data["drafts"]
+    ]
+    takes = []
+    for take in data["takes"]:
+        entry = {
+            "id": take["id"],
+            "status": take["status"],
+            "stage": take.get("stage") if take["status"] in ("queued", "running") else None,
+            "draft_version": take.get("draft_version"),
+            "resolution": take.get("resolution"),
+            "seconds": take.get("seconds"),
+            "credits": take.get("credits_charged") if take.get("credits_charged") is not None else take.get("credits_estimated"),
+            "file": full(take.get("file")),
+            "memo": take.get("memo"),
+            "error": take.get("error"),
+            "picked": data.get("picked") == take["id"],
+        }
+        if prompts:
+            entry["prompt_en"] = take.get("prompt_en")
+        takes.append(entry)
+    view = {
+        "scene": data["scene"],
+        "cut": data["label"],
+        "title": data.get("title"),
+        "status": (data.get("summary") or {}).get("status"),
+        "mode": data.get("mode_resolved"),
+        "skill": data.get("skill"),
+        "conti_seconds": data.get("runtime_seconds"),
+        "folder": folder,  # inputs[].file, takes[].file은 이 폴더 기준
+        "morphic_project": (data.get("project") or {}).get("name"),
+        "inputs": inputs,
+        "reference_order": [f"{r['tag']}={r['title']}" for r in data.get("refs", [])],
+        "drafts": drafts,
+        "takes": takes,
+        "estimate": {k: (data.get("estimate") or {}).get(k) for k in ("total", "resolution", "seconds")},
+        "running": [f"{a['title']}: {a.get('stage') or ''}".strip(": ") for a in data.get("activities", []) if a["status"] == "running"],
+    }
+    if data["drafts"]:
+        latest = data["drafts"][-1]
+        view["latest_draft"] = {"version": latest["version"], "prompt_en": latest["prompt_en"], "prompt_ko": latest.get("prompt_ko")}
+    if prompts:
+        view["conti"] = (data.get("materials") or {}).get("shots")
+    return _clean(view)
+
+
+def _out(value: Any) -> str:
+    return _dump(_clean(value))
+
+
+# 도구 ------------------------------------------------------------------------
+@mcp.tool(structured_output=False)
+async def status() -> str:
+    """현재 상태: 선택된 Morphic 프로젝트, 오늘 쓴 크레딧, 진행 중 작업, 서비스 연결, 프롬프트용 CLI 설정."""
+    header = await _call("GET", "/api/header")
+    connections = await _call("GET", "/api/connections")
+    settings = await _call("GET", "/api/settings")
+    cli = settings.get("cli")
+    return _out(
+        {
+            "morphic_project": header.get("project_name") or "(미설정 — 앱 환경설정에서 골라야 생성 가능)",
+            "pending_project_change": header.get("pending_project"),
+            "credits_today": header.get("credits_today"),
+            "daily_limit": settings.get("daily_credit_limit"),
+            "running": {k: header.get(k) for k in ("prep_running", "generating", "drafting")},
+            "connections": {
+                name: ("ok" if entry.get("ok") or entry.get("logged_in") else entry.get("message") or "로그인 필요")
+                for name, entry in connections.items()
+            },
+            "prompt_cli": {"cli": cli, "model": (settings.get("models") or {}).get(cli), "effort": (settings.get("efforts") or {}).get(cli)},
+            "skills": settings.get("skills"),
+            "app": BASE,
+        }
+    )
+
+
+@mcp.tool(structured_output=False)
+async def list_scenes() -> str:
+    """씬 목록 (master-keyframe + 이 PC에 작업 기록이 있는 씬)."""
+    data = await _call("GET", "/api/scenes")
+    return _out({"scenes": data["scenes"], "master_keyframe_error": data["master_keyframe"].get("error")})
+
+
+@mcp.tool(structured_output=False)
+async def list_cuts(scene: str) -> str:
+    """씬의 컷 목록과 컷별 진행 상태. scene 예: "S17"."""
+    data = await _call("GET", f"/api/scenes/{scene}/cuts")
+    cuts = [
+        {"cut": c["label"], "title": c.get("title"), "status": c["status"], "takes": c["take_count"], "picked": c.get("picked"), "seconds": c.get("runtime_seconds")}
+        for c in data["cuts"]
+    ]
+    return _out({"scene": scene, "title": data.get("title"), "counts": data["counts"], "cuts": cuts, "master_keyframe_error": data["master_keyframe"].get("error")})
+
+
+@mcp.tool(structured_output=False)
+async def get_cut(scene: str, cut: int, with_prompts: bool = False) -> str:
+    """컷 하나의 자료·레퍼런스 순서·초안·테이크. with_prompts=true면 콘티와 테이크별 프롬프트도 포함."""
+    return _dump(_cut_view(await _call("GET", _path(scene, cut)), prompts=with_prompts))
+
+
+@mcp.tool(structured_output=False)
+async def fetch_materials(scene: str, cut: int) -> str:
+    """master-keyframe에서 이 컷의 콘티, 앵커샷, 원본 영상, 캐릭터 시트를 받아 컷 폴더에 둔다."""
+    return _dump(_cut_view(await _call("POST", _path(scene, cut, "/materials")), prompts=True))
+
+
+@mcp.tool(structured_output=False)
+async def add_file(scene: str, cut: int, kind: str, path: str, shot: str = "", character_id: str = "") -> str:
+    """작업자 PC의 파일을 컷에 등록한다. kind: anchor | previz | blockout | sheet | background (그 밖에 anchor_upscaled, anchor_clean). path는 절대 경로."""
+    body = {"kind": kind, "path": path, "shot": shot or None, "character_id": character_id or None}
+    return _dump(_cut_view(await _call("POST", _path(scene, cut, "/paths"), body=body)))
+
+
+@mcp.tool(structured_output=False)
+async def update_cut(scene: str, cut: int, input_id: str = "", use: bool | None = None, remove: bool = False, mode: str = "") -> str:
+    """레퍼런스 구성을 바꾼다. input_id + use(생성에 쓸지) 또는 remove(입력 삭제), 그리고/또는 mode("i2v"|"v2v"|"auto")."""
+    data = None
+    if input_id and remove:
+        data = await _call("DELETE", _path(scene, cut, f"/inputs/{input_id}"))
+    elif input_id and use is not None:
+        data = await _call("PATCH", _path(scene, cut, f"/inputs/{input_id}"), body={"use": use})
+    if mode:
+        data = await _call("PUT", _path(scene, cut, "/mode"), body={"mode": "" if mode == "auto" else mode})
+    if data is None:
+        raise ValueError("바꿀 내용이 없습니다. input_id와 use/remove, 또는 mode를 주세요.")
+    return _dump(_cut_view(data))
+
+
+@mcp.tool(structured_output=False)
+async def prep(scene: str, cut: int, operation: str, input_id: str, options: dict | None = None) -> str:
+    """depth-your-3d 전처리를 시작한다. operation: upscale(앵커 이미지) | denoise(앵커 이미지) | blockout(프리비즈 영상 → depth+클레이).
+    options 예: {"scale": 4}. 끝나면 결과가 원본 대신 레퍼런스로 들어간다. 진행은 wait로 기다린다."""
+    body = {"operation": operation, "input_id": input_id, "options": options}
+    return _dump(_cut_view(await _call("POST", _path(scene, cut, "/prep"), body=body)))
+
+
+@mcp.tool(structured_output=False)
+async def wait(scene: str, cut: int, seconds: int = 50) -> str:
+    """이 컷의 진행 중 작업(전처리·CLI 초안·생성)이 끝날 때까지 최대 seconds초(≤50) 기다린 뒤 컷 상태를 돌려준다. running이 남아 있으면 다시 부른다."""
+    deadline = time.monotonic() + max(0, min(int(seconds), 50))
+    while True:
+        data = await _call("GET", _path(scene, cut))
+        busy = any(a["status"] == "running" for a in data.get("activities", []))
+        if not busy or time.monotonic() >= deadline:
+            view = _cut_view(data)
+            failed = [f"{a['title']}: {a['error']}" for a in data.get("activities", [])[:3] if a["status"] == "error"]
+            if failed:
+                view["recent_errors"] = failed
+            return _dump(view)
+        await asyncio.sleep(2.0)
+
+
+@mcp.tool(structured_output=False)
+async def get_brief(scene: str, cut: int, instruction: str = "", seconds: int | None = None) -> str:
+    """직접 프롬프트를 쓸 때 쓴다. 읽어야 할 스킬 파일 경로(SKILL.md, references)와 이 컷의 작업 요청문(콘티, @image/@video 번호, 파일 경로)을 준다.
+    instruction을 주면 최신 초안을 고치는 요청문이 된다. 스킬 파일을 읽고 그 형식대로 쓴 뒤 save_draft로 저장한다."""
+    return _out(await _call("GET", _path(scene, cut, "/brief"), params={"instruction": instruction, "seconds": seconds}))
+
+
+@mcp.tool(structured_output=False)
+async def save_draft(scene: str, cut: int, prompt_en: str, prompt_ko: str = "", instruction: str = "", seconds: int | None = None, note: str = "", author: str = "") -> str:
+    """프롬프트 초안을 새 버전으로 저장한다(처음 쓴 것이든 고친 것이든). instruction에는 사용자가 요청한 수정 내용을, author에는 자신의 이름(claude, chatgpt 등)을 적는다.
+    @image1/@video1 번호는 get_cut의 reference_order와 같아야 한다."""
+    body = {"prompt_en": prompt_en, "prompt_ko": prompt_ko, "instruction": instruction, "seconds": seconds, "note": note, "author": author, "source": "agent"}
+    data = await _call("POST", _path(scene, cut, "/drafts"), body=body)
+    latest = data["drafts"][-1]
+    return _out({"saved_version": latest["version"], "changed_from_previous": latest.get("diff"), "estimate": data.get("estimate", {}).get("total")})
+
+
+@mcp.tool(structured_output=False)
+async def draft_with_cli(scene: str, cut: int, instruction: str = "", base_version: int | None = None, base_take: str = "", seconds: int | None = None) -> str:
+    """작업자 PC에 설치된 CLI(환경설정에서 고른 것)로 스킬을 실행해 초안을 만든다. instruction을 주면 최신 초안(또는 base_version/base_take)을 고친다.
+    몇 분 걸린다. wait로 기다린 뒤 latest_draft를 확인한다."""
+    body = {"instruction": instruction, "base_version": base_version, "base_take": base_take or None, "seconds": seconds}
+    data = await _call("POST", _path(scene, cut, "/drafts/run"), body=body)
+    return _out({"started": data["activity"]["title"], "with": data["activity"]["stage"], "next": "wait"})
+
+
+@mcp.tool(structured_output=False)
+async def estimate(scene: str, cut: int, resolution: str = "", seconds: int | None = None) -> str:
+    """생성 예상 크레딧(Seedance 2.5, 21:9). resolution: 480p | 720p | 1080p. 오늘 사용량과 하루 한도도 준다."""
+    return _out(await _call("GET", _path(scene, cut, "/estimate"), params={"resolution": resolution, "seconds": seconds}))
+
+
+@mcp.tool(structured_output=False)
+async def generate(scene: str, cut: int, confirmed_credits: int, draft_version: int | None = None, resolution: str = "", seconds: int | None = None, force_refs: bool = False) -> str:
+    """Morphic에서 영상을 생성한다. 조직 크레딧을 쓴다 — estimate의 total을 사용자에게 보여 주고 동의를 받은 뒤, 그 값을 confirmed_credits에 넣어 부른다.
+    최신 초안(또는 draft_version)과 현재 레퍼런스를 작업자 본인의 Morphic 프로젝트에 올려 생성한다. 몇 분 걸린다. wait로 기다린다."""
+    body = {"confirmed_credits": confirmed_credits, "draft_version": draft_version, "resolution": resolution or None, "seconds": seconds, "force_refs": force_refs}
+    data = await _call("POST", _path(scene, cut, "/generate"), body=body)
+    take = data["take"]
+    return _out({"take": take["id"], "status": take["status"], "credits_estimated": take["credits_estimated"], "project": take["project_name"], "next": "wait"})
+
+
+@mcp.tool(structured_output=False)
+async def review_take(scene: str, cut: int, take: str, pick: bool | None = None, memo: str | None = None) -> str:
+    """테이크를 채택(pick=true)하거나 채택을 풀고(pick=false), 메모를 남긴다."""
+    data = None
+    if memo is not None:
+        data = await _call("PUT", _path(scene, cut, f"/takes/{take}/memo"), body={"text": memo})
+    if pick is not None:
+        data = await _call("PUT", _path(scene, cut, "/pick"), body={"take": take if pick else None})
+    if data is None:
+        raise ValueError("pick 또는 memo를 주세요.")
+    return _dump(_cut_view(data))
+
+
+@mcp.tool(structured_output=False)
+async def get_log(day: str = "", scene: str = "", status: str = "", query: str = "") -> str:
+    """생성 기록과 크레딧 합계. day: YYYY-MM-DD, status: picked | done | failed | running, query: 프롬프트 검색어."""
+    data = await _call("GET", "/api/log", params={"day": day, "scene": scene, "status": status, "query": query})
+    return _out({"summary": data["summary"], "rows": data["rows"][:40], "more": max(0, len(data["rows"]) - 40)})
+
+
+@mcp.tool(structured_output=False)
+async def settings(changes: dict | None = None) -> str:
+    """환경설정을 본다. changes를 주면 바꾼다. 키: cli(claude|codex|gemini), models{cli:모델}, efforts{cli:low|medium|high|max}, skills{i2v,v2v},
+    default_resolution, daily_credit_limit, mk_url, d3d_url, work_dir, morphic_project_id+morphic_project_name.
+    Morphic 프로젝트 변경은 바로 반영되지 않고, 작업자가 앱에서 확정해야 한다."""
+    if changes:
+        data = await _call("PUT", "/api/settings", params={"from_agent": "true"}, body=changes)
+    else:
+        data = await _call("GET", "/api/settings")
+    clis = await _call("GET", "/api/clis")
+    data["installed_clis"] = {c["id"]: (c["version"] or "설치됨") if c["installed"] else "없음" for c in clis["clis"]}
+    data["effort_options"] = {c["id"]: c["efforts"] for c in clis["clis"]}
+    return _out(data)
+
+
+@mcp.tool(structured_output=False)
+async def morphic_projects(query: str = "") -> str:
+    """Morphic 프로젝트를 이름으로 찾는다. 조직 전체가 나오므로 작업자 본인 것만 고르게 한다. 로그인이 안 돼 있으면 open_app으로 환경설정을 열어 로그인하게 한다."""
+    return _out(await _call("GET", "/api/morphic/projects", params={"query": query}))
+
+
+@mcp.tool(structured_output=False)
+async def open_app(scene: str = "", cut: int | None = None, page: str = "") -> str:
+    """작업자 브라우저에 앱 화면을 연다. scene과 cut을 주면 그 컷, page는 log | settings."""
+    await (await _client()).aclose()
+    target = BASE + "/"
+    if page in ("log", "settings"):
+        target += f"#/{page}"
+    elif scene and cut is not None:
+        target += f"#/cut/{scene}/{cut}"
+    elif scene:
+        target += f"#/scene/{scene}"
+    webbrowser.open(target)
+    return _out({"opened": target})
+
+
+def main() -> None:
+    mcp.run()
+
+
+if __name__ == "__main__":
+    main()

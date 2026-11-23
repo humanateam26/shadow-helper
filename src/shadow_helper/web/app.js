@@ -1,0 +1,876 @@
+// SHADOW Helper 화면. 빌드 없이 도는 단일 파일이다.
+// 모든 데이터는 로컬 REST API에서 오고, 에이전트(MCP)가 바꾼 내용도 몇 초 안에 여기 보인다.
+
+const view = document.getElementById('view');
+const dialog = document.getElementById('dialog');
+
+const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+const num = (value) => Number(value || 0).toLocaleString('ko-KR');
+const enc = encodeURIComponent;
+
+const state = {
+  route: { page: 'board' },
+  header: null,
+  settings: null,
+  clis: null,
+  data: {}, // 현재 화면의 데이터
+  ui: {}, // 화면별 입력 상태 (다시 그려도 유지)
+  cache: {}, // 영역별 마지막 HTML
+};
+
+// API ------------------------------------------------------------------------
+async function api(method, path, body) {
+  const options = { method, headers: {} };
+  if (body instanceof FormData) options.body = body;
+  else if (body !== undefined) {
+    options.headers['Content-Type'] = 'application/json';
+    options.body = JSON.stringify(body);
+  }
+  let response;
+  try {
+    response = await fetch(path, options);
+  } catch {
+    throw Object.assign(new Error('앱 서버에 연결할 수 없습니다. SHADOW Helper가 켜져 있는지 확인해 주세요.'), { status: 0, data: {} });
+  }
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw Object.assign(new Error(data.detail || `요청이 실패했습니다 (${response.status})`), { status: response.status, data });
+  return data;
+}
+
+function toast(message, fail = false) {
+  const box = document.getElementById('toast');
+  const item = document.createElement('div');
+  if (fail) item.className = 'fail';
+  item.textContent = message;
+  box.append(item);
+  setTimeout(() => item.remove(), fail ? 7000 : 3200);
+}
+
+async function run(work, done) {
+  try {
+    const result = await work();
+    if (done) toast(done);
+    return result;
+  } catch (error) {
+    toast(error.message, true);
+    return null;
+  }
+}
+
+// 그리기 도구 ------------------------------------------------------------------
+let composing = false; // 한글 조합 중
+document.addEventListener('compositionstart', () => { composing = true; });
+document.addEventListener('compositionend', () => { composing = false; });
+
+function put(id, html) {
+  const el = document.getElementById(id);
+  if (!el || state.cache[id] === html) return;
+  const active = document.activeElement;
+  const inside = active && el.contains(active);
+  // 한글을 조합하는 중이거나 선택 상자가 열려 있으면 건드리지 않는다. 다음 갱신 때 그린다.
+  if (inside && (composing || active.tagName === 'SELECT')) return;
+  const keep = inside && active.id ? { id: active.id, start: active.selectionStart, end: active.selectionEnd, scroll: active.scrollTop } : null;
+  el.innerHTML = html;
+  state.cache[id] = html;
+  if (keep) {
+    const again = document.getElementById(keep.id);
+    if (again) {
+      again.focus({ preventScroll: true });
+      try { again.setSelectionRange(keep.start, keep.end); } catch { /* 선택 범위가 없는 입력 */ }
+      again.scrollTop = keep.scroll;
+    }
+  }
+}
+
+function shell(sections) {
+  const key = JSON.stringify(sections);
+  if (state.cache.__shell === key) return;
+  state.cache = { __shell: key };
+  view.innerHTML = sections.map((s) => `<div id="${s}"></div>`).join('');
+}
+
+const fmtTime = (iso) => {
+  if (!iso) return '';
+  const d = new Date(iso);
+  const pad = (n) => String(n).padStart(2, '0');
+  const today = new Date().toDateString() === d.toDateString();
+  return `${today ? '' : `${pad(d.getMonth() + 1)}-${pad(d.getDate())} `}${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
+const fmtSpan = (from, to) => {
+  if (!from) return '';
+  const seconds = Math.max(0, Math.round(((to ? new Date(to) : new Date()) - new Date(from)) / 1000));
+  return seconds < 60 ? `${seconds}초` : `${Math.floor(seconds / 60)}분 ${seconds % 60}초`;
+};
+const metaText = (meta = {}) => [meta.width && `${meta.width}×${meta.height}`, meta.duration && `${Number(meta.duration).toFixed(1)}초`].filter(Boolean).join(' · ');
+const GROUPS = { picked: '채택', review: '검토 대기', running: '진행 중', fail: '실패', idle: '미착수' };
+const TAKE_STATUS = { queued: '대기', running: '생성 중', done: '완료', failed: '실패', cancelled: '취소' };
+const CONTI = [['shot_size', '샷 크기'], ['lens', '렌즈'], ['camera_position', '카메라 위치'], ['movement', '카메라 무브'], ['directing_point', '연출 포인트'], ['dof', '심도'], ['primary_focus', '포커스'], ['focus_planes', '포커스 면'], ['focus_transition', '포커스 전환'], ['focus_purpose', '포커스 의도']];
+const SUMMARY = [['target_summary', '이 컷의 내용'], ['source_summary', '극적 맥락'], ['continuity_before', '앞 상황'], ['continuity_after', '뒤 상황']];
+const KINDS = [['previz', '프리비즈 영상'], ['blockout', '블록아웃 (이미 만든 것)'], ['anchor', '앵커샷'], ['sheet', '캐릭터 시트'], ['background', '배경 레퍼런스']];
+const CLI_NAME = { claude: 'Claude Code', codex: 'Codex CLI', gemini: 'Gemini CLI' };
+
+// 라우팅 ----------------------------------------------------------------------
+function parseRoute() {
+  const parts = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
+  if (parts[0] === 'cut' && parts[1] && parts[2]) return { page: 'cut', scene: parts[1], cut: parts[2] };
+  if (parts[0] === 'log') return { page: 'log' };
+  if (parts[0] === 'settings') return { page: 'settings' };
+  return { page: 'board', scene: parts[0] === 'scene' ? parts[1] : null };
+}
+
+async function navigate() {
+  state.route = parseRoute();
+  state.cache = {};
+  state.data = {};
+  view.innerHTML = '<div class="page"><p class="muted">불러오는 중…</p></div>';
+  renderNav();
+  await refresh(true);
+  view.focus({ preventScroll: true });
+  window.scrollTo(0, 0);
+}
+
+function renderNav() {
+  const page = state.route.page === 'cut' ? 'board' : state.route.page;
+  const items = [['board', '#/', '씬 보드'], ['log', '#/log', '전체 기록'], ['settings', '#/settings', '환경설정']];
+  document.getElementById('nav').innerHTML = items.map(([key, href, label]) => `<a href="${href}"${key === page ? ' aria-current="page"' : ''}>${label}</a>`).join('');
+}
+
+// 상단 ------------------------------------------------------------------------
+async function loadHeader() {
+  try {
+    state.header = await api('GET', '/api/header');
+  } catch {
+    document.getElementById('chips').innerHTML = '<span class="chip warn">앱 서버 연결 끊김</span>';
+    return;
+  }
+  const h = state.header;
+  const chips = [];
+  if (h.demo) chips.push('<span class="chip warn">데모 모드 · 실제 서비스에 연결하지 않음</span>');
+  if (h.prep_running) chips.push(`<span class="chip run"><i class="spin"></i>전처리 ${h.prep_running}</span>`);
+  if (h.drafting) chips.push(`<span class="chip run"><i class="spin"></i>프롬프트 작성 ${h.drafting}</span>`);
+  if (h.generating) chips.push(`<span class="chip run"><i class="spin"></i>Morphic 생성 중 ${h.generating}</span>`);
+  chips.push(`<span class="chip">오늘 ${num(h.credits_today)} 크레딧</span>`);
+  chips.push(h.project_set ? `<a class="chip line" href="#/settings" title="Morphic 프로젝트">${esc(h.project_name)}</a>` : '<a class="chip warn" href="#/settings">Morphic 프로젝트 미설정</a>');
+  const html = chips.join('');
+  if (state.cache.__chips !== html) {
+    document.getElementById('chips').innerHTML = html;
+    state.cache.__chips = html;
+  }
+  const pending = h.pending_project;
+  const banner = pending
+    ? `<div class="banner"><p>대화 중인 에이전트가 Morphic 프로젝트를 <strong>${esc(pending.name || pending.id)}</strong>(으)로 바꾸려 합니다. 본인 프로젝트가 맞을 때만 바꿔 주세요.</p>
+        <button class="btn primary sm" data-act="project-confirm" data-accept="1">바꾸기</button><button class="btn sm" data-act="project-confirm" data-accept="">거절</button></div>`
+    : '';
+  if (state.cache.__banner !== banner) {
+    document.getElementById('banner').innerHTML = banner;
+    state.cache.__banner = banner;
+  }
+}
+
+async function loadConfig(force = false) {
+  if (!state.settings || force) state.settings = await api('GET', '/api/settings');
+  if (!state.clis || force) {
+    // CLI 버전 확인은 앱을 켠 직후 몇 초 걸린다. 화면을 먼저 그리고, 오면 다시 그린다.
+    state.clis ||= { clis: [], pending: true, checked_at: null };
+    api('GET', '/api/clis').then((found) => { state.clis = found; rerender(); }).catch(() => {});
+  }
+}
+
+function rerender() {
+  if (state.route.page === 'cut' && state.data.cut) renderCut();
+  if (state.route.page === 'settings' && state.data.morphic) renderSettings();
+}
+
+// 씬 보드 ---------------------------------------------------------------------
+async function loadBoard(first, route) {
+  const d = state.data;
+  if (first || !d.scenes || Date.now() - (d.scenesAt || 0) > 30000) {
+    d.scenes = await api('GET', '/api/scenes');
+    d.scenesAt = Date.now();
+  }
+  const codes = d.scenes.scenes.map((s) => s.code);
+  let code = state.route.scene;
+  if (!code) {
+    let last = null;
+    try { last = localStorage.getItem('shadow.scene'); } catch { /* 저장소 없음 */ }
+    code = codes.includes(last) ? last : codes[0];
+  }
+  d.code = code || null;
+  if (code) {
+    try { localStorage.setItem('shadow.scene', code); } catch { /* 저장소 없음 */ }
+    d.cuts = await api('GET', `/api/scenes/${enc(code)}/cuts`);
+  }
+  if (route !== state.route) return;
+  renderBoard();
+}
+
+function renderBoard() {
+  const d = state.data;
+  const ui = (state.ui.board ||= { filter: 'all' });
+  shell(['board']);
+  const mk = d.scenes.master_keyframe;
+  const sceneList = d.scenes.scenes.map((s) => `
+    <a class="scene" href="#/scene/${enc(s.code)}"${s.code === d.code ? ' aria-current="page"' : ''}>
+      <span class="row" style="justify-content:space-between"><span class="code">${esc(s.code)}</span><span class="dim">채택 ${s.picked} · 작업 ${s.worked}</span></span>
+      ${s.title ? `<span class="dim">${esc(s.title)}</span>` : ''}
+    </a>`).join('');
+  let notice = '';
+  if (!mk.configured) notice = '<p class="note">master-keyframe 주소가 없습니다. <a href="#/settings">환경설정</a>에 입력하면 씬과 컷이 여기 나옵니다.</p>';
+  else if (!mk.ok) notice = `<p class="note fail">master-keyframe에 연결하지 못했습니다: ${esc(mk.error)}. 이 PC에 있는 작업 기록만 보여 줍니다.</p>`;
+
+  let main = '';
+  if (!d.code) {
+    main = `${notice}<p class="empty">아직 씬이 없습니다. master-keyframe을 연결하거나, 아래에서 씬 코드와 컷 번호로 바로 여세요.</p>`;
+  } else {
+    const cuts = d.cuts.cuts;
+    const counts = d.cuts.counts;
+    const summary = [`컷 ${cuts.length}개`, ...Object.entries(GROUPS).filter(([key]) => counts[key]).map(([key, label]) => `${label} ${counts[key]}`)].join(' · ');
+    const filters = [['all', '전체', cuts.length], ...Object.entries(GROUPS).map(([key, label]) => [key, label, counts[key] || 0])]
+      .map(([key, label, count]) => `<button type="button" class="btn sm" data-act="filter" data-key="${key}" aria-pressed="${ui.filter === key}">${label} ${count}</button>`).join('');
+    const shown = cuts.filter((c) => ui.filter === 'all' || c.group === ui.filter);
+    const cards = shown.map((c) => {
+      const take = c.picked || c.thumb_take;
+      const media = take
+        ? `<video src="/files/${enc(c.scene)}/${c.label}/takes/${take}.mp4#t=0.1" preload="metadata" muted playsinline></video><span class="tag">${take}${c.picked ? ' 채택' : ''}</span>`
+        : c.thumb_url ? `<img src="${esc(c.thumb_url)}" alt="" loading="lazy"><span class="tag">앵커샷</span>` : '자료 없음';
+      const note = c.group === 'picked' ? `테이크 ${c.take_count}개 · ${c.picked} 채택`
+        : c.group === 'review' ? `테이크 ${c.take_count}개 · 채택할 테이크를 골라 주세요`
+        : c.group === 'running' ? c.status
+        : c.group === 'fail' ? '마지막 테이크 실패 · 사유 보기'
+        : c.draft_count ? `프롬프트 초안 v${c.draft_count} 있음 · 아직 생성 전`
+        : c.steps.material === 'done' ? '자료 받음' : '자료를 아직 받지 않음';
+      const meta = [c.mode, c.runtime_seconds && `${c.runtime_seconds}초`, c.shot_count > 1 && `샷 ${c.shot_count}개`].filter(Boolean).join(' · ');
+      return `<a class="card" href="#/cut/${enc(c.scene)}/${c.cut}">
+        <div class="thumb">${media}</div>
+        <div class="body">
+          <div class="row" style="gap:8px"><span class="code">${c.label}</span><span class="dim">${esc(meta)}</span><span class="status ${c.group}" style="margin-left:auto">${esc(c.status)}</span></div>
+          ${c.title ? `<p class="small">${esc(c.title)}</p>` : ''}
+          <div class="steps">${[['material', '자료'], ['prep', '전처리'], ['generate', '생성'], ['pick', '채택']].map(([key, label]) => `<div><i class="${c.steps[key]}"></i>${label}</div>`).join('')}</div>
+          <p class="dim">${esc(note)}</p>
+        </div></a>`;
+    }).join('');
+    main = `<div class="title-row"><h1>${esc(d.code)}</h1>${d.cuts.title ? `<span>${esc(d.cuts.title)}</span>` : ''}<p class="muted">${summary}</p></div>
+      ${notice}
+      <div class="filters" role="group" aria-label="상태로 걸러 보기">${filters}</div>
+      ${shown.length ? `<div class="cards">${cards}</div>` : '<p class="empty">이 상태에 해당하는 컷이 없습니다.</p>'}`;
+  }
+  put('board', `<div class="board">
+    <aside><div class="row" style="justify-content:space-between;padding:0 8px"><h3>씬</h3><span class="dim">master-keyframe 기준</span></div>
+      <div class="stack tight">${sceneList || '<p class="dim" style="padding:0 8px">없음</p>'}</div>
+      <form class="sub" data-submit="open-cut"><span class="label">씬·컷 번호로 바로 열기</span>
+        <div class="row"><input type="text" name="scene" aria-label="씬 코드" placeholder="S17" class="w-s" required><input type="number" name="cut" aria-label="컷 번호" placeholder="3" min="1" class="w-s" required></div>
+        <button class="btn sm">열기</button></form>
+    </aside>
+    <div class="main">${main}</div></div>`);
+}
+
+// 컷 --------------------------------------------------------------------------
+const cutKey = () => `${state.route.scene}/${state.route.cut}`;
+const cutPath = (tail = '') => `/api/cuts/${enc(state.route.scene)}/${enc(state.route.cut)}${tail}`;
+const cutUi = () => (state.ui[cutKey()] ||= { instruction: '', seconds: '', resolution: '', version: null, sel: null, editing: false, memo: null, baseTake: null });
+
+async function loadCut(first, route) {
+  if (first) await loadConfig();
+  const cut = await api('GET', `/api/cuts/${enc(route.scene)}/${enc(route.cut)}`);
+  if (route !== state.route) return;
+  state.data.cut = cut;
+  renderCut();
+  ensureEstimate();
+}
+
+function applyCut(data) {
+  if (!data) return;
+  // 초안·생성 시작 응답은 { cut: {...} }로 감싸져 오고, 나머지는 컷 기록 그대로 온다(기록의 cut은 번호).
+  state.data.cut = data.cut && typeof data.cut === 'object' ? data.cut : data;
+  renderCut();
+  ensureEstimate();
+  loadHeader();
+}
+
+async function ensureEstimate() {
+  const c = state.data.cut;
+  const ui = cutUi();
+  const draft = currentDraft(c, ui);
+  if (!draft) return;
+  const resolution = ui.resolution || c.estimate.resolution;
+  const seconds = draft.seconds || c.seconds_default;
+  const key = `${resolution}|${seconds}|${c.refs.map((r) => r.input_id).join(',')}`;
+  if (ui.estKey === key) return;
+  ui.estKey = key;
+  try {
+    ui.estimate = await api('GET', cutPath(`/estimate?resolution=${enc(resolution)}&seconds=${seconds}`));
+  } catch (error) {
+    ui.estimate = { error: error.message };
+  }
+  if (cutKey() === `${c.scene}/${state.route.cut}`) renderCut();
+}
+
+const currentDraft = (c, ui) => (c.drafts.length ? c.drafts.find((d) => d.version === ui.version) || c.drafts[c.drafts.length - 1] : null);
+const diffHtml = (diff) => diff.map((d) => `<p class="${d.op === '-' ? 'minus' : 'plus'}">${d.op === '-' ? '−' : '+'} ${esc(d.text)}</p>`).join('');
+
+function renderCut() {
+  const c = state.data.cut;
+  const ui = cutUi();
+  shell(['cut-head', 'cut-new', 'cut-takes', 'cut-inputs', 'cut-add', 'cut-materials']);
+  const s = c.summary;
+  const credits = c.takes.reduce((sum, t) => sum + (t.credits_charged || 0), 0);
+  const running = c.activities.filter((a) => a.status === 'running');
+
+  // 머리 ----------------------------------------------------------------------
+  put('cut-head', `<div class="page" style="padding-bottom:0"><div class="page-head">
+    <div class="stack tight">
+      <nav class="crumbs" aria-label="현재 위치"><a href="#/">씬 보드</a><span aria-hidden="true">/</span><a href="#/scene/${enc(c.scene)}">${esc(c.scene)}</a><span aria-hidden="true">/</span><span>${c.label}</span></nav>
+      <div class="title-row"><h1>${esc(c.scene)} · ${c.label}</h1>${c.title ? `<span>${esc(c.title)}</span>` : ''}<span class="status ${s.group}">${esc(s.status)}</span></div>
+      <p class="muted">${[c.mode_resolved, `${c.seconds_default}초`, '21:9', `테이크 ${c.takes.length}개`, credits ? `이 컷에 ${num(credits)} 크레딧 사용` : ''].filter(Boolean).join(' · ')}</p>
+    </div>
+    <div class="row">
+      <label class="row" style="gap:6px">방식<select id="mode" data-change="mode" class="w-m">
+        <option value=""${c.mode ? '' : ' selected'}>자동 (${c.mode_resolved})</option>
+        <option value="i2v"${c.mode === 'i2v' ? ' selected' : ''}>i2v · 앵커샷만</option>
+        <option value="v2v"${c.mode === 'v2v' ? ' selected' : ''}>v2v · 블록아웃 영상</option></select></label>
+      <button class="btn" data-act="materials">${c.materials ? '자료 다시 가져오기' : 'master-keyframe에서 자료 가져오기'}</button>
+      <button class="btn" data-act="open-folder">컷 폴더 열기</button>
+    </div></div></div>`);
+
+  // 새 테이크 -------------------------------------------------------------------
+  const cli = state.settings.cli;
+  const cliInfo = state.clis.clis.find((x) => x.id === cli) || {};
+  const drafting = running.find((a) => a.kind === 'draft');
+  const lastDraftError = c.activities.find((a) => a.kind === 'draft' && a.status !== 'running');
+  const draft = currentDraft(c, ui);
+  const hasDrafts = c.drafts.length > 0;
+  let draftNote = '';
+  if (drafting) draftNote = `<p class="note run row"><i class="spin"></i>${esc(drafting.stage || '작성 중')} · ${fmtSpan(drafting.started_at)} 경과. 스킬 문서를 읽고 쓰느라 몇 분 걸릴 수 있습니다.</p>`;
+  else if (lastDraftError && lastDraftError.status === 'error') draftNote = `<p class="note fail">프롬프트 작성에 실패했습니다: ${esc(lastDraftError.error)}</p>`;
+  if (!state.clis.pending && !cliInfo.installed && !state.header?.demo) draftNote += `<p class="note fail">${esc(CLI_NAME[cli])}가 이 PC에 없습니다. <a href="#/settings">환경설정</a>에서 다른 CLI를 고르거나, 대화 중인 에이전트에게 초안을 맡기세요.</p>`;
+
+  let draftPanel = '';
+  if (draft) {
+    const latest = c.drafts[c.drafts.length - 1];
+    const by = draft.source === 'cli' ? `${CLI_NAME[draft.cli] || draft.cli}${draft.model ? ` · ${draft.model}` : ''}${draft.effort ? ` · ${draft.effort}` : ''}`
+      : draft.source === 'agent' ? `대화 중인 에이전트${draft.cli ? ` (${draft.cli})` : ''}가 저장` : '직접 수정';
+    const est = ui.estimate || {};
+    const generating = running.some((a) => a.kind === 'generate');
+    const nowRefs = c.refs.map((r) => `${r.tag}:${r.input_id}`).join();
+    const draftRefs = (draft.refs || []).map((r) => `${r.tag}:${r.input_id}`).join();
+    const refsChanged = draftRefs && draftRefs !== nowRefs;
+    const blocked = !c.project.id ? 'Morphic 프로젝트를 먼저 정해야 합니다' : !c.refs.length ? '생성에 쓸 레퍼런스가 없습니다' : est.error || '';
+    const body = ui.editing
+      ? `<div class="cols"><div class="field"><label for="edit-en">영문 프롬프트</label><textarea id="edit-en" class="code" rows="16" data-input="editEn">${esc(ui.editEn)}</textarea></div>
+          <div class="field"><label for="edit-ko">한글 요약</label><textarea id="edit-ko" rows="8" data-input="editKo">${esc(ui.editKo)}</textarea>
+          <label for="edit-why">무엇을 고쳤는지 (선택)</label><input type="text" id="edit-why" data-input="editWhy" value="${esc(ui.editWhy || '')}"></div></div>
+        <div class="row"><button class="btn primary" data-act="edit-save">새 버전으로 저장</button><button class="btn" data-act="edit-cancel">취소</button></div>`
+      : `<div class="cols"><div class="stack tight"><h3>영문 프롬프트</h3><p class="prompt">${esc(draft.prompt_en)}</p></div>
+          <div class="stack tight"><h3>한글 요약</h3><p class="prompt ko">${esc(draft.prompt_ko || '(없음)')}</p>${draft.note ? `<h3>설정 · 가정</h3><p class="prompt ko small muted">${esc(draft.note)}</p>` : ''}</div></div>
+        ${refsChanged ? '<p class="note fail">이 초안을 만든 뒤 레퍼런스 구성이 바뀌어 @image/@video 번호가 다를 수 있습니다. 수정 요청으로 새 버전을 만드는 것이 안전합니다.</p>' : ''}
+        <div class="row">
+          <button class="btn primary" data-act="gen-open"${blocked || generating ? ' disabled' : ''}>Morphic에서 생성${est.total ? ` · 예상 ${num(est.total)} 크레딧` : ''}</button>
+          <label class="row" style="gap:6px">해상도<select id="resolution" data-change="resolution" class="w-s">${['480p', '720p', '1080p'].map((r) => `<option${(ui.resolution || c.estimate.resolution) === r ? ' selected' : ''}>${r}</option>`).join('')}</select></label>
+          <button class="btn" data-act="edit-start">직접 고치기</button>
+          <button class="btn" data-act="copy" data-what="draft">복사</button>
+          <span class="small muted">${blocked ? esc(blocked) : generating ? '생성이 진행 중입니다' : `생성 위치: Morphic 프로젝트 <strong>${esc(c.project.name)}</strong>`}</span>
+        </div>`;
+    draftPanel = `<div class="sub">
+      <div class="row"><h3>프롬프트 초안</h3>
+        <div class="versions" role="group" aria-label="초안 버전">${c.drafts.map((d) => `<button class="btn sm" data-act="version" data-v="${d.version}" aria-pressed="${d.version === draft.version}">v${d.version}</button>`).join('')}</div>
+        <span class="dim">${esc(by)} · ${fmtTime(draft.created_at)} · ${draft.seconds}초${draft.version !== latest.version ? ' · 최신 버전이 아닙니다' : ''}</span></div>
+      ${draft.instruction ? `<p class="small"><span class="label">요청</span> ${esc(draft.instruction)}</p>` : ''}
+      ${draft.diff?.length ? `<div class="diff stack tight"><h3>v${draft.version - 1}에서 바뀐 부분</h3>${diffHtml(draft.diff)}</div>` : ''}
+      ${body}</div>`;
+  }
+  const base = ui.baseTake ? `<p class="note row">${ui.baseTake}의 프롬프트를 바탕으로 고칩니다.<button class="btn sm" data-act="base-clear">취소</button></p>` : '';
+  put('cut-new', `<div class="page" style="padding-bottom:0"><section class="panel" aria-label="새 테이크">
+    <header><h2>새 테이크</h2><span class="muted small">스킬로 프롬프트를 만들고, 확인한 뒤 생성합니다. 대화 중인 에이전트에게 시켜도 여기 같은 기록에 쌓입니다.</span></header>
+    <div class="split">
+      <div class="sub"><dl class="kv" style="grid-template-columns:1fr 1fr">
+        <div><dt>스킬</dt><dd>${esc(c.skill)}</dd></div><div><dt>실행 CLI</dt><dd>${esc(CLI_NAME[cli])}${cliInfo.installed || state.clis.pending ? '' : ' (없음)'}</dd></div>
+        <div><dt>모델</dt><dd>${esc(state.settings.models[cli] || 'CLI 기본값')}</dd></div><div><dt>effort</dt><dd>${esc(state.settings.efforts[cli] || '—')}</dd></div></dl>
+        <a href="#/settings">환경설정에서 바꾸기</a></div>
+      <div class="stack">
+        <div class="field"><label for="instruction">${hasDrafts ? '수정 요청' : '추가 지시 (선택)'}</label>
+          <textarea id="instruction" rows="3" data-input="instruction" placeholder="${hasDrafts ? '예: 손 동작을 박자에 맞춰 더 빠르게. 돌아보기 전에 반 박자 멈춤.' : '예: 대사는 없음. 마지막 1초는 표정만.'}">${esc(ui.instruction)}</textarea></div>
+        ${base}
+        <div class="row">
+          <label class="row" style="gap:6px">길이(초)<input type="number" id="seconds" class="w-s" min="4" max="30" data-input="seconds" value="${esc(ui.seconds)}" placeholder="${c.seconds_default}"></label>
+          ${hasDrafts
+            ? `<button class="btn primary" data-act="draft-run"${drafting ? ' disabled' : ''}>요청대로 고쳐 새 버전 만들기</button><button class="btn" data-act="draft-fresh"${drafting ? ' disabled' : ''}>처음부터 다시 쓰기</button>`
+            : `<button class="btn primary" data-act="draft-fresh"${drafting ? ' disabled' : ''}>프롬프트 생성</button>`}
+        </div>
+        ${draftNote}
+      </div>
+    </div>${draftPanel}</section></div>`);
+
+  // 테이크 ---------------------------------------------------------------------
+  if (!c.takes.some((t) => t.id === ui.sel)) ui.sel = c.picked || (c.takes.length ? c.takes[c.takes.length - 1].id : null);
+  let takes = '<p class="empty">아직 테이크가 없습니다. 위에서 초안을 만들고 생성하면 여기에 쌓입니다.</p>';
+  if (c.takes.length) {
+    const list = [...c.takes].reverse().map((t) => {
+      const picked = c.picked === t.id;
+      const chip = picked ? '<span class="status picked">채택</span>' : t.status === 'done' ? '' : `<span class="status ${t.status === 'failed' ? 'fail' : 'running'}">${TAKE_STATUS[t.status] || t.status}</span>`;
+      const charge = t.credits_charged ?? t.credits_estimated;
+      return `<button type="button" class="take" data-act="take" data-id="${t.id}" aria-pressed="${ui.sel === t.id}">
+        <span class="head"><span class="id">${t.id}</span><span class="dim">${fmtTime(t.created_at)}</span><span style="margin-left:auto">${chip}</span></span>
+        <span class="dim">${t.resolution} · ${t.seconds}초 · ${num(charge)} 크레딧${t.credits_charged == null ? ' (예상)' : ''}</span>
+        ${t.memo ? `<span class="small">${esc(t.memo)}</span>` : ''}</button>`;
+    }).join('');
+    const t = c.takes.find((x) => x.id === ui.sel);
+    const picked = c.picked === t.id;
+    let player = '';
+    if (t.status === 'done' && t.url) player = `<div class="player"><video src="${esc(t.url)}" controls loop playsinline preload="metadata"></video></div>`;
+    else if (t.status === 'failed') player = `<p class="note fail">생성에 실패했습니다: ${esc(t.error)}<br>이 테이크는 과금되지 않은 것으로 기록했습니다. Morphic에서 실제 과금 여부를 한 번 확인해 주세요.</p>`;
+    else player = `<p class="note run row"><i class="spin"></i>${esc(t.stage || '진행 중')} · ${fmtSpan(t.created_at)} 경과. 창을 닫아도 계속 진행되고, 앱을 다시 켜면 이어서 확인합니다.</p>`;
+    const memo = ui.memo !== null
+      ? `<div class="field"><label for="memo">메모</label><textarea id="memo" rows="2" data-input="memo">${esc(ui.memo)}</textarea><div class="row"><button class="btn sm primary" data-act="memo-save">저장</button><button class="btn sm" data-act="memo-cancel">취소</button></div></div>`
+      : t.memo ? `<p class="small"><span class="label">메모</span> ${esc(t.memo)}</p>` : '';
+    takes = `<div class="split"><div class="takes">${list}</div>
+      <div class="stack">
+        ${player}
+        <div class="row">
+          ${t.status === 'done' ? `<button class="btn${picked ? '' : ' primary'}" data-act="pick">${picked ? '채택 해제' : '이 테이크 채택'}</button>` : ''}
+          <button class="btn" data-act="copy" data-what="take">프롬프트 복사</button>
+          <button class="btn" data-act="base-take">이 프롬프트를 고쳐 다시 만들기</button>
+          <button class="btn" data-act="memo-start">메모 ${t.memo ? '고치기' : '쓰기'}</button>
+        </div>
+        ${memo}
+        <dl class="kv">
+          <div><dt>모델 · 방식</dt><dd>${esc(t.model)} · ${t.mode}</dd></div>
+          <div><dt>해상도 · 길이</dt><dd>${t.resolution} · ${t.seconds}초 · ${t.aspect_ratio}</dd></div>
+          <div><dt>크레딧</dt><dd>${t.credits_charged != null ? `${num(t.credits_charged)} (과금)` : `${num(t.credits_estimated)} (예상)`}</dd></div>
+          <div><dt>생성 시각 · 소요</dt><dd>${fmtTime(t.created_at)}${t.finished_at ? ` · ${fmtSpan(t.created_at, t.finished_at)}` : ''}</dd></div>
+          <div><dt>초안 버전</dt><dd>v${t.draft_version}</dd></div>
+          <div><dt>Morphic 프로젝트</dt><dd>${esc(t.project_name)}</dd></div>
+          ${t.generation_id ? `<div><dt>Morphic 생성 ID</dt><dd class="mono small">${esc(t.generation_id)}</dd></div>` : ''}
+        </dl>
+        <div class="cols">
+          <div class="stack tight"><h3>영문 프롬프트</h3><p class="prompt">${esc(t.prompt_en)}</p></div>
+          <div class="stack">
+            <div class="stack tight"><h3>한글 요약</h3><p class="prompt ko">${esc(t.prompt_ko || '(없음)')}</p></div>
+            ${t.instruction ? `<div class="stack tight"><h3>수정 요청</h3><p class="small">${esc(t.instruction)}</p></div>` : ''}
+            ${t.diff?.length ? `<div class="diff stack tight"><h3>앞 테이크에서 바뀐 부분</h3>${diffHtml(t.diff)}</div>` : ''}
+            <div class="stack tight"><h3>레퍼런스 연결</h3><ul class="refs">${t.refs.map((r) => `<li><span class="t">${esc(r.tag)}</span><span>${esc(r.title)}</span></li>`).join('')}</ul></div>
+          </div>
+        </div>
+      </div></div>`;
+  }
+  put('cut-takes', `<div class="page" style="padding-bottom:0"><section class="panel" aria-label="테이크"><header><h2>테이크</h2></header>${takes}</section></div>`);
+
+  // 입력 준비 -------------------------------------------------------------------
+  const tiles = c.inputs.map((i) => {
+    const busy = i.status === 'queued' || i.status === 'running';
+    const isVideo = i.kind === 'previz' || i.kind === 'blockout';
+    const media = !i.url ? (busy ? '<i class="spin"></i>' : '파일 없음') : isVideo ? `<video src="${esc(i.url)}#t=0.1" preload="metadata" muted playsinline controls></video>` : `<img src="${esc(i.url)}" alt="${esc(i.title)}" loading="lazy">`;
+    const job = i.job || {};
+    const progress = busy ? `<div class="bar" role="progressbar" aria-valuenow="${Math.round((job.progress || 0) * 100)}" aria-valuemin="0" aria-valuemax="100"><span style="width:${Math.round((job.progress || 0) * 100)}%"></span></div>
+      <span class="small" style="color:var(--blue-text)">${esc(job.stage || '대기')}${job.position ? ` · 대기 ${job.position}번째` : ''} · ${Math.round((job.progress || 0) * 100)}%</span>` : '';
+    const prep = i.status !== 'ready' ? '' : i.kind.startsWith('anchor')
+      ? `<button class="btn sm" data-act="prep" data-op="upscale" data-id="${i.id}">업스케일</button><button class="btn sm" data-act="prep" data-op="denoise" data-id="${i.id}">노이즈 제거</button>`
+      : i.kind === 'previz' ? `<button class="btn sm primary" data-act="prep" data-op="blockout" data-id="${i.id}">블록아웃 변환</button>` : '';
+    return `<div class="tile${i.use ? '' : ' off'}">
+      <div class="thumb">${media}</div>
+      <div class="info">
+        <span class="kind">${esc(i.label)}${i.source ? ` · ${esc(i.source)}` : ''}</span>
+        <span class="name">${esc(i.title)}</span>
+        ${metaText(i.meta) ? `<span class="dim mono">${metaText(i.meta)}</span>` : ''}
+        ${progress}
+        ${i.status === 'error' ? `<p class="note fail small">${esc(i.error)}</p>` : ''}
+        ${i.status === 'ready' ? `<div class="row" style="justify-content:space-between"><label class="check"><input type="checkbox" data-change="use" data-id="${i.id}"${i.use ? ' checked' : ''}>생성에 사용</label>
+          <span class="tagchip${i.tag ? '' : ' off'}">${i.tag || '미사용'}</span></div>` : ''}
+        ${i.morphic ? `<span class="dim">Morphic에 올린 이름: ${esc(i.morphic.name)}</span>` : ''}
+        <div class="row" style="gap:6px">${prep}${busy ? '' : `<button class="btn sm ghost danger" data-act="input-remove" data-id="${i.id}" aria-label="${esc(i.title)} 삭제">삭제</button>`}</div>
+      </div></div>`;
+  }).join('');
+  const order = c.refs.length ? `<p class="small muted">업로드 순서 (${c.mode_resolved}): ${c.refs.map((r) => `<span class="mono" style="color:var(--accent)">${r.tag}</span> ${esc(r.title)}`).join(' → ')}</p>` : '';
+  put('cut-inputs', `<div class="page" style="padding-bottom:0"><section class="panel" aria-label="입력 준비">
+    <header><h2>입력 준비</h2><span class="muted small">생성에 쓸 이미지·영상. 전처리는 depth-your-3d에서 돌고, 끝나면 원본 대신 들어갑니다.</span></header>
+    ${order}
+    ${tiles ? `<div class="tiles">${tiles}</div>` : '<p class="empty">아직 입력이 없습니다. master-keyframe에서 자료를 가져오거나 아래에서 파일을 추가하세요.</p>'}
+    </section></div>`);
+  // 파일 추가 칸은 따로 둔다. 전처리 진행률이 바뀔 때 고른 파일이 지워지지 않게.
+  put('cut-add', `<div class="page" style="padding-bottom:0;padding-top:12px"><form class="panel" data-submit="add-file"><span class="label">이 PC의 파일 추가 (프리비즈 영상, 직접 만든 앵커샷 등)</span>
+      <div class="row">
+        <select name="kind" aria-label="종류" class="w-m">${KINDS.map(([key, label]) => `<option value="${key}">${label}</option>`).join('')}</select>
+        <input type="file" name="file" aria-label="파일" required style="flex:1 1 220px;padding:7px">
+        <input type="text" name="shot" aria-label="샷 (선택)" placeholder="샷 A" class="w-s">
+        <input type="text" name="character_id" aria-label="캐릭터 (선택)" placeholder="캐릭터" class="w-s">
+        <button class="btn">추가</button>
+      </div></form></div>`);
+
+  // 컷 자료 --------------------------------------------------------------------
+  const m = c.materials;
+  let materials = '<p class="empty">master-keyframe에서 아직 자료를 가져오지 않았습니다.</p>';
+  if (m) {
+    const shots = m.shots.map((shot) => {
+      const rows = CONTI.filter(([key]) => shot[key]).map(([key, label]) => `<div><dt>${label}</dt><dd>${esc(shot[key])}</dd></div>`).join('');
+      const summary = SUMMARY.filter(([key]) => shot.summary?.[key]).map(([key, label]) => `<p class="small"><span class="label">${label}</span> ${esc(shot.summary[key])}</p>`).join('');
+      return `<div class="sub"><div class="row"><h3>샷 ${esc(shot.label)}</h3><span class="dim">${[shot.display_code, shot.runtime_seconds && `${shot.runtime_seconds}초`, shot.anchor_level && `앵커: ${shot.anchor_level}`].filter(Boolean).map(esc).join(' · ')}</span></div>
+        ${rows ? `<dl class="kv">${rows}</dl>` : '<p class="dim">콘티 항목이 비어 있습니다.</p>'}${summary}</div>`;
+    }).join('');
+    materials = `<div class="cols">${shots}</div>
+      <p class="dim">등장 캐릭터: ${m.characters.length ? m.characters.map((x) => esc(x.character_id)).join(', ') : '등록된 레퍼런스 없음'} · ${fmtTime(m.fetched_at)}에 가져옴. master-keyframe에는 시나리오 원문을 주는 API가 없어 컷 요약만 보여 줍니다.</p>`;
+  }
+  put('cut-materials', `<div class="page"><section class="panel" aria-label="컷 자료"><header><h2>컷 자료</h2><span class="muted small">master-keyframe에서 읽어 온 내용</span></header>${materials}</section></div>`);
+}
+
+async function openGenerate(force = false) {
+  const c = state.data.cut;
+  const ui = cutUi();
+  const draft = currentDraft(c, ui);
+  const resolution = ui.resolution || c.estimate.resolution;
+  const est = await run(() => api('GET', cutPath(`/estimate?resolution=${enc(resolution)}&seconds=${draft.seconds}`)));
+  if (!est) return;
+  const over = est.daily_limit && est.spent_today + est.total > est.daily_limit;
+  dialog.innerHTML = `<form method="dialog" class="stack">
+    <h2 id="dialog-title">Morphic에서 생성</h2>
+    <p class="muted">${esc(c.scene)} ${c.label} · 초안 v${draft.version} · ${esc(est.model)} · ${est.resolution} · ${est.seconds}초 · 21:9</p>
+    <div class="sum"><span>출력 영상 ${est.seconds}초</span><span>${num(est.output)}</span>
+      <span>레퍼런스 영상 (최소 4초 과금)</span><span>${num(est.reference_video)}</span>
+      <span class="total">예상 합계</span><span class="total">${num(est.total)} 크레딧</span></div>
+    <ul class="refs">${c.refs.map((r) => `<li><span class="t">${r.tag}</span><span>${esc(r.title)}</span></li>`).join('')}</ul>
+    <p class="small muted">프로젝트 <strong>${esc(c.project.name)}</strong> · 오늘 사용 ${num(est.spent_today)}${est.daily_limit ? ` / 한도 ${num(est.daily_limit)}` : ''} 크레딧. 조직 크레딧에서 빠집니다. 실제 과금이 예상의 115%를 넘으면 Morphic이 요청을 거절합니다.</p>
+    ${over ? '<p class="note fail">하루 한도를 넘어 생성할 수 없습니다. 환경설정에서 한도를 바꿀 수 있습니다.</p>' : ''}
+    ${force ? '<p class="note fail">레퍼런스 구성이 초안을 만든 때와 다릅니다. 프롬프트의 @image/@video 번호가 지금 순서와 맞는지 확인한 뒤 진행하세요.</p>' : ''}
+    <div class="row end"><button class="btn" value="cancel">취소</button>
+      <button class="btn primary" value="go"${over ? ' disabled' : ''}>${num(est.total)} 크레딧 사용하고 생성</button></div></form>`;
+  dialog.returnValue = '';
+  dialog.showModal();
+  dialog.onclose = async () => {
+    if (dialog.returnValue !== 'go') return;
+    try {
+      const result = await api('POST', cutPath('/generate'), { confirmed_credits: est.total, draft_version: draft.version, resolution: est.resolution, seconds: est.seconds, force_refs: force });
+      ui.sel = result.take.id;
+      toast(`${result.take.id} 생성을 시작했습니다`);
+      applyCut(result);
+    } catch (error) {
+      if (error.data?.refs_changed) openGenerate(true);
+      else toast(error.message, true);
+    }
+  };
+}
+
+// 전체 기록 -------------------------------------------------------------------
+async function loadLog(first, route = state.route) {
+  const ui = (state.ui.log ||= { day: '', scene: '', status: '', query: '' });
+  const d = state.data;
+  if (first || !d.scenes) d.scenes = await api('GET', '/api/scenes').catch(() => ({ scenes: [] }));
+  const params = Object.entries(ui).filter(([, v]) => v).map(([k, v]) => `${k}=${enc(v)}`).join('&');
+  d.log = await api('GET', `/api/log?${params}`);
+  if (route !== state.route) return;
+  renderLog();
+}
+
+function renderLog() {
+  const ui = state.ui.log;
+  const { rows, summary: s } = state.data.log;
+  shell(['log-head', 'log-body']);
+  const scenes = state.data.scenes.scenes.filter((x) => x.worked).map((x) => `<option${ui.scene === x.code ? ' selected' : ''}>${esc(x.code)}</option>`).join('');
+  const statuses = [['', '모든 상태'], ['picked', '채택'], ['done', '완료'], ['running', '생성 중'], ['failed', '실패']].map(([v, l]) => `<option value="${v}"${ui.status === v ? ' selected' : ''}>${l}</option>`).join('');
+  put('log-head', `<div class="page" style="padding-bottom:0"><div class="title-row"><h1 class="plain">전체 기록</h1><p class="muted">이 PC에서 만든 생성 기록입니다. 다른 작업자의 기록은 여기 없습니다.</p></div>
+    <div class="row">
+      <label class="field">날짜<input type="date" id="f-day" data-change="log" data-key="day" value="${esc(ui.day)}" class="w-m"></label>
+      <label class="field">씬<select id="f-scene" data-change="log" data-key="scene" class="w-m"><option value="">모든 씬</option>${scenes}</select></label>
+      <label class="field">상태<select id="f-status" data-change="log" data-key="status" class="w-m">${statuses}</select></label>
+      <label class="field" style="flex:1 1 220px">프롬프트 검색<input type="search" id="f-query" data-change="log" data-key="query" value="${esc(ui.query)}" placeholder="프롬프트에 들어간 말"></label>
+    </div></div>`);
+  const state2 = { picked: ['picked', '채택'], done: ['review', '완료'], failed: ['fail', '실패'], running: ['running', '생성 중'], queued: ['running', '대기'], cancelled: ['idle', '취소'] };
+  const body = rows.map((r) => {
+    const [cls, label] = state2[r.status] || ['idle', r.status];
+    const cutNo = Number(r.cut.replace(/\D/g, ''));
+    return `<tr><td class="nowrap">${esc(r.created_at.slice(0, 10))} ${fmtTime(r.created_at).slice(-5)}</td>
+      <td class="nowrap"><a href="#/cut/${enc(r.scene)}/${cutNo}" class="mono">${esc(r.scene)} ${r.cut}</a></td><td class="mono">${r.take}</td>
+      <td>${r.mode}</td><td class="nowrap">${r.resolution} · ${r.seconds}초</td>
+      <td class="num">${r.credits_charged != null ? num(r.credits_charged) : `${num(r.credits_estimated)} (예상)`}</td>
+      <td><span class="status ${cls}">${label}</span></td><td class="small muted">${esc(r.prompt_head)}</td></tr>`;
+  }).join('');
+  put('log-body', `<div class="page">
+    <div class="stats">
+      <div class="stat"><span class="dim">생성</span><b>${s.count}</b><span class="dim">v2v ${s.by_mode.v2v} · i2v ${s.by_mode.i2v}</span></div>
+      <div class="stat"><span class="dim">사용 크레딧</span><b>${num(s.credits_charged)}</b><span class="dim">${s.credits_pending ? `진행 중 예상 ${num(s.credits_pending)}` : '과금 완료 기준'}</span></div>
+      <div class="stat"><span class="dim">채택</span><b>${s.picked}</b><span class="dim">${s.credits_per_pick != null ? `채택 1건당 ${num(s.credits_per_pick)} 크레딧` : '아직 없음'}</span></div>
+      <div class="stat"><span class="dim">실패</span><b>${s.failed}</b><span class="dim">과금 없음으로 기록</span></div>
+    </div>
+    ${rows.length ? `<div class="table-wrap"><table><thead><tr><th>시각</th><th>씬 · 컷</th><th>테이크</th><th>방식</th><th>해상도 · 길이</th><th style="text-align:right">크레딧</th><th>상태</th><th>프롬프트</th></tr></thead><tbody>${body}</tbody></table></div>`
+      : '<p class="empty">조건에 맞는 기록이 없습니다.</p>'}</div>`);
+}
+
+// 환경설정 --------------------------------------------------------------------
+async function loadSettings(first, route) {
+  const d = state.data;
+  if (first) {
+    await loadConfig(true);
+    [d.skills, d.connections] = await Promise.all([api('GET', '/api/skills'), api('GET', '/api/connections')]);
+  }
+  d.morphic = await api('GET', '/api/morphic/status');
+  if (route !== state.route) return;
+  renderSettings();
+}
+
+function renderSettings() {
+  const d = state.data;
+  const st = state.settings;
+  const ui = (state.ui.settings ||= { query: '', projects: null, chosen: '', projectError: '' });
+  shell(['set-head', 'set-project', 'set-cli', 'set-skills', 'set-conn']);
+  put('set-head', '<div class="page" style="padding-bottom:0"><div class="title-row"><h1 class="plain">환경설정</h1><p class="muted">이 PC에만 저장됩니다. 바꾸면 바로 반영됩니다.</p></div></div>');
+
+  // Morphic 프로젝트 -------------------------------------------------------------
+  const mo = d.morphic;
+  const current = st.morphic_project_id
+    ? `<p>현재 프로젝트: <strong>${esc(st.morphic_project_name)}</strong> <span class="mono dim">${esc(st.morphic_project_id)}</span></p>`
+    : '<p class="note fail">아직 정하지 않았습니다. 정하기 전에는 업로드와 생성을 할 수 없습니다.</p>';
+  let login;
+  if (mo.logged_in) login = `<p class="row"><span class="dot ok"></span>Morphic 로그인됨${mo.demo ? ' (데모)' : ''}<button class="btn sm" data-act="morphic-logout">로그아웃</button></p>`;
+  else if (mo.login_in_progress) login = `<p class="note run row"><i class="spin"></i>브라우저에서 Morphic 로그인을 마쳐 주세요.${mo.login_url ? ` 창이 안 열렸으면 <a href="${esc(mo.login_url)}" target="_blank" rel="noopener">여기</a>를 누르세요.` : ''}</p>`;
+  else login = `<p class="row"><span class="dot bad"></span>Morphic에 로그인하지 않았습니다.<button class="btn sm primary" data-act="morphic-login"${mo.configured ? '' : ' disabled'}>Morphic 로그인</button></p>${mo.login_error ? `<p class="note fail">로그인 실패: ${esc(mo.login_error)}</p>` : ''}`;
+  const clientField = `<div class="field"><label for="client-url">Morphic 로그인용 앱 등록 주소 (client metadata URL)</label>
+    <input type="url" id="client-url" data-change="setting" data-key="morphic_client_id_url" value="${esc(st.morphic_client_id_url)}" placeholder="https://…/shadow-helper-client.json">
+    <span class="dim">Morphic은 앱을 이 주소의 공개 JSON 문서로 식별합니다. 팀에서 한 번 만들어 둔 주소를 넣으세요. 만드는 법은 README의 "Morphic 연결"에 있습니다.</span></div>`;
+  const list = ui.projects
+    ? ui.projects.length
+      ? `<div class="projects" role="radiogroup" aria-label="Morphic 프로젝트">${ui.projects.map((p) => `<label><input type="radio" name="project" value="${esc(p.id)}" data-change="project-choose"${ui.chosen === p.id ? ' checked' : ''}>
+          <span>${esc(p.name)}</span><span class="dim" style="margin-left:auto">${p.selected ? '현재 선택' : esc((p.updated_at || '').slice(0, 10))}</span></label>`).join('')}</div>
+        <div class="row"><button class="btn primary" data-act="project-set"${ui.chosen ? '' : ' disabled'}>이 프로젝트로 정하기</button><span class="dim">조직 전체 프로젝트가 나옵니다. 반드시 본인 이름의 프로젝트를 고르세요.</span></div>`
+      : '<p class="dim">이름이 맞는 프로젝트가 없습니다.</p>'
+    : '';
+  put('set-project', `<div class="page" style="padding-bottom:0"><section class="panel" aria-label="Morphic 프로젝트">
+    <header><h2>Morphic 프로젝트 <span class="status fail" style="margin-left:6px">필수</span></h2><span class="muted small">업로드와 생성 결과가 들어갈 곳. 프로젝트 이름이 아니라 ID로 저장해, 이름이 같은 다른 사람 프로젝트에 들어가지 않습니다.</span></header>
+    ${current}${login}${mo.logged_in ? '' : clientField}
+    <div class="cols">
+      <form class="sub" data-submit="project-search"><span class="label">목록에서 고르기 (로그인 필요)</span>
+        <div class="row"><input type="search" id="project-query" name="query" aria-label="프로젝트 이름" placeholder="본인 이름으로 찾기" data-input="query" value="${esc(ui.query)}" style="flex:1 1 180px"><button class="btn"${mo.logged_in ? '' : ' disabled'}>찾기</button></div>
+        ${ui.projectError ? `<p class="note fail">${esc(ui.projectError)}</p>` : ''}${list}</form>
+      <form class="sub" data-submit="project-manual"><span class="label">직접 입력</span>
+        <div class="field"><label for="project-url">프로젝트 주소 또는 ID</label><input type="text" id="project-url" name="url" placeholder="https://studio.morphic.com/projects/…/files" required></div>
+        <div class="field"><label for="project-name">프로젝트 이름 (화면 표시용)</label><input type="text" id="project-name" name="name" placeholder="본인 이름" required></div>
+        <div class="row"><button class="btn">이 프로젝트로 정하기</button></div></form>
+    </div></section></div>`);
+
+  // CLI ------------------------------------------------------------------------
+  const cards = state.clis.clis.map((c) => {
+    const test = c.test ? `<p class="note${c.test.ok ? '' : ' fail'} small">${esc(c.test.message)}</p>` : '';
+    const efforts = c.efforts.length
+      ? `<div class="row" role="group" aria-label="${esc(c.name)} effort" style="gap:6px"><span class="label">effort</span>${c.efforts.map((e) => `<button class="btn sm" data-act="effort" data-cli="${c.id}" data-v="${e}" aria-pressed="${c.effort === e}">${e}</button>`).join('')}</div>`
+      : '<p class="dim">이 CLI는 effort 설정이 없습니다.</p>';
+    return `<div class="option${c.selected ? ' on' : ''}">
+      <label class="pick"><input type="radio" name="cli" value="${c.id}" data-change="cli"${c.selected ? ' checked' : ''}${c.installed ? '' : ' disabled'}>${esc(c.name)}</label>
+      <p class="row small"><span class="dot ${c.installed ? 'ok' : 'bad'}"></span>${c.installed ? `설치됨 · ${esc(c.version || '버전 확인 안 됨')}` : '설치되어 있지 않음'}</p>
+      ${c.installed ? `<p class="dim mono" style="overflow-wrap:anywhere">${esc(c.path)}</p>` : `<p class="dim">설치: <span class="mono">${esc(c.install_hint)}</span></p>`}
+      <div class="field"><label for="model-${c.id}">모델 (비우면 CLI 기본값)</label><input type="text" id="model-${c.id}" data-change="model" data-cli="${c.id}" value="${esc(c.model)}" placeholder="${c.id === 'claude' ? '예: opus, sonnet' : 'CLI의 -m 옵션에 넣는 모델 이름'}"></div>
+      ${efforts}
+      <p class="cmd">${esc(c.command)}</p>
+      <div class="row"><button class="btn sm" data-act="cli-test" data-cli="${c.id}"${c.installed && ui.testing !== c.id ? '' : ' disabled'}>${ui.testing === c.id ? '확인 중…' : '로그인까지 확인'}</button></div>
+      ${test}</div>`;
+  }).join('');
+  put('set-cli', `<div class="page" style="padding-bottom:0"><section class="panel" aria-label="프롬프트 CLI">
+    <header><h2>프롬프트를 만드는 CLI</h2><span class="muted small">이 PC에 설치된 CLI가 본인 계정으로 스킬을 실행합니다. ${state.clis.checked_at ? `${fmtTime(state.clis.checked_at)} 확인` : ''}</span><button class="btn sm grow" data-act="cli-refresh">다시 확인</button></header>
+    ${state.clis.pending ? '<p class="note run row"><i class="spin"></i>설치된 CLI를 확인하는 중…</p>' : `<div class="options">${cards}</div>`}</section></div>`);
+
+  // 스킬, 기본값 -----------------------------------------------------------------
+  const skillSelect = (mode) => `<label class="field">${mode} 스킬<select id="skill-${mode}" data-change="skill" data-mode="${mode}" class="w-m">${d.skills.map((s) => `<option${st.skills[mode] === s.name ? ' selected' : ''}>${esc(s.name)}</option>`).join('')}</select></label>`;
+  put('set-skills', `<div class="page" style="padding-bottom:0"><section class="panel" aria-label="스킬과 생성 기본값">
+    <header><h2>스킬과 생성 기본값</h2><span class="muted small">스킬 파일은 레포의 skills/ 폴더에 있습니다. 고치면 다음 실행부터 반영됩니다.</span></header>
+    <div class="row" style="align-items:flex-end">${skillSelect('i2v')}${skillSelect('v2v')}
+      <label class="field">기본 해상도<select id="def-res" data-change="setting" data-key="default_resolution" class="w-s">${['480p', '720p', '1080p'].map((r) => `<option${st.default_resolution === r ? ' selected' : ''}>${r}</option>`).join('')}</select></label>
+      <label class="field">하루 크레딧 한도 (0 = 없음)<input type="number" id="def-limit" min="0" step="100" data-change="setting" data-key="daily_credit_limit" data-number="1" value="${esc(st.daily_credit_limit)}" class="w-m"></label></div>
+    <div class="table-wrap"><table><thead><tr><th>스킬</th><th>기본 지정</th><th>고친 날</th><th>위치</th></tr></thead><tbody>
+      ${d.skills.map((s) => `<tr><td class="mono">${esc(s.name)}</td><td>${s.default_for.join(', ') || '—'}</td><td class="nowrap">${esc(s.modified.slice(0, 10))}</td><td class="small muted mono">${esc(s.path)}</td></tr>`).join('')}
+    </tbody></table></div></section></div>`);
+
+  // 연결 ------------------------------------------------------------------------
+  const conn = d.connections;
+  const line = (entry) => `<p class="row small"><span class="dot ${entry.ok ? 'ok' : 'bad'}"></span>${esc(entry.message)}</p>`;
+  put('set-conn', `<div class="page"><section class="panel" aria-label="연결">
+    <header><h2>연결</h2><span class="muted small">사내망 서비스 주소와 작업 폴더</span><button class="btn sm grow" data-act="conn-refresh">연결 다시 확인</button></header>
+    <div class="cols">
+      <div class="field"><label for="mk-url">master-keyframe 주소</label><input type="url" id="mk-url" data-change="setting" data-key="mk_url" value="${esc(st.mk_url)}" placeholder="http://192.168.0.10:8000">${line(conn.master_keyframe)}</div>
+      <div class="field"><label for="d3d-url">depth-your-3d 주소</label><input type="url" id="d3d-url" data-change="setting" data-key="d3d_url" value="${esc(st.d3d_url)}" placeholder="http://192.168.0.20:8188">${line(conn.depth_your_3d)}</div>
+      <div class="field"><label for="work-dir">작업 폴더 (기록과 영상이 쌓이는 곳)</label><input type="text" id="work-dir" data-change="setting" data-key="work_dir" value="${esc(st.work_dir)}" placeholder="${esc(conn.work_dir.path)}">${line({ ok: conn.work_dir.ok, message: `${conn.work_dir.path} · ${conn.work_dir.message}` })}</div>
+    </div></section></div>`);
+}
+
+async function saveSetting(changes, message = '저장했습니다') {
+  const saved = await run(() => api('PUT', '/api/settings', changes), message);
+  if (!saved) return false;
+  state.settings = saved;
+  if (!state.clis.pending) state.clis = await api('GET', '/api/clis');
+  if (state.route.page === 'settings') renderSettings();
+  loadHeader();
+  return true;
+}
+
+// 이벤트 ----------------------------------------------------------------------
+const actions = {
+  filter: (el) => { state.ui.board.filter = el.dataset.key; renderBoard(); },
+  'project-confirm': async (el) => {
+    const saved = await run(() => api('POST', '/api/settings/project/confirm', { accept: Boolean(el.dataset.accept) }), el.dataset.accept ? '프로젝트를 바꿨습니다' : '요청을 거절했습니다');
+    if (saved) { state.settings = saved; await refresh(true); }
+  },
+  // 컷
+  materials: async (el) => { el.disabled = true; applyCut(await run(() => api('POST', cutPath('/materials')), '자료를 가져왔습니다')); el.disabled = false; },
+  'open-folder': () => run(() => api('POST', cutPath('/open-folder'))),
+  'draft-run': () => startDraft(false),
+  'draft-fresh': () => startDraft(true),
+  version: (el) => { const ui = cutUi(); ui.version = Number(el.dataset.v); ui.editing = false; renderCut(); ensureEstimate(); },
+  'edit-start': () => { const ui = cutUi(); const d = currentDraft(state.data.cut, ui); Object.assign(ui, { editing: true, editEn: d.prompt_en, editKo: d.prompt_ko || '', editWhy: '' }); renderCut(); },
+  'edit-cancel': () => { cutUi().editing = false; renderCut(); },
+  'edit-save': async () => {
+    const ui = cutUi();
+    const base = currentDraft(state.data.cut, ui);
+    const data = await run(() => api('POST', cutPath('/drafts'), { prompt_en: ui.editEn, prompt_ko: ui.editKo, instruction: ui.editWhy || '직접 수정', source: 'manual', base_version: base.version, seconds: base.seconds }), '새 버전으로 저장했습니다');
+    if (data) { ui.editing = false; ui.version = null; applyCut(data); }
+  },
+  'gen-open': () => openGenerate(false),
+  copy: async (el) => {
+    const c = state.data.cut;
+    const ui = cutUi();
+    const text = el.dataset.what === 'draft' ? currentDraft(c, ui).prompt_en : c.takes.find((t) => t.id === ui.sel).prompt_en;
+    try { await navigator.clipboard.writeText(text); toast('영문 프롬프트를 복사했습니다'); } catch { toast('복사하지 못했습니다. 직접 선택해 복사해 주세요.', true); }
+  },
+  take: (el) => { const ui = cutUi(); ui.sel = el.dataset.id; ui.memo = null; renderCut(); },
+  pick: async () => {
+    const c = state.data.cut;
+    const ui = cutUi();
+    applyCut(await run(() => api('PUT', cutPath('/pick'), { take: c.picked === ui.sel ? null : ui.sel }), c.picked === ui.sel ? '채택을 풀었습니다' : `${ui.sel}을 채택했습니다`));
+  },
+  'base-take': () => { const ui = cutUi(); ui.baseTake = ui.sel; renderCut(); document.getElementById('instruction')?.focus(); },
+  'base-clear': () => { cutUi().baseTake = null; renderCut(); },
+  'memo-start': () => { const ui = cutUi(); ui.memo = state.data.cut.takes.find((t) => t.id === ui.sel).memo || ''; renderCut(); document.getElementById('memo')?.focus(); },
+  'memo-cancel': () => { cutUi().memo = null; renderCut(); },
+  'memo-save': async () => {
+    const ui = cutUi();
+    const data = await run(() => api('PUT', cutPath(`/takes/${ui.sel}/memo`), { text: ui.memo }), '메모를 저장했습니다');
+    if (data) { ui.memo = null; applyCut(data); }
+  },
+  prep: async (el) => applyCut(await run(() => api('POST', cutPath('/prep'), { operation: el.dataset.op, input_id: el.dataset.id }), '전처리를 시작했습니다')),
+  'input-remove': async (el) => applyCut(await run(() => api('DELETE', cutPath(`/inputs/${el.dataset.id}`)), '입력을 지웠습니다')),
+  // 환경설정
+  'morphic-login': async () => { state.data.morphic = (await run(() => api('POST', '/api/morphic/login'))) || state.data.morphic; renderSettings(); },
+  'morphic-logout': async () => { state.data.morphic = (await run(() => api('POST', '/api/morphic/logout'), '로그아웃했습니다')) || state.data.morphic; renderSettings(); },
+  'project-set': async () => {
+    const ui = state.ui.settings;
+    const project = ui.projects.find((p) => p.id === ui.chosen);
+    if (project && await saveSetting({ morphic_project_id: project.id, morphic_project_name: project.name }, `프로젝트를 ${project.name}(으)로 정했습니다`)) { ui.projects = null; ui.chosen = ''; renderSettings(); }
+  },
+  effort: (el) => saveSetting({ efforts: { [el.dataset.cli]: el.dataset.v } }),
+  'cli-refresh': async () => { state.clis = (await run(() => api('GET', '/api/clis?refresh=true'), 'CLI 설치 상태를 다시 확인했습니다')) || state.clis; renderSettings(); },
+  'cli-test': async (el) => {
+    const ui = state.ui.settings;
+    ui.testing = el.dataset.cli;
+    renderSettings();
+    await run(() => api('POST', `/api/clis/${el.dataset.cli}/test`));
+    ui.testing = null;
+    state.clis = await api('GET', '/api/clis');
+    renderSettings();
+  },
+  'conn-refresh': async () => { state.data.connections = (await run(() => api('GET', '/api/connections'), '연결을 다시 확인했습니다')) || state.data.connections; renderSettings(); },
+};
+
+async function startDraft(fresh) {
+  const ui = cutUi();
+  const c = state.data.cut;
+  if (!fresh && !ui.instruction.trim()) { toast('무엇을 고칠지 수정 요청에 적어 주세요.', true); document.getElementById('instruction')?.focus(); return; }
+  const base = fresh ? {} : ui.baseTake ? { base_take: ui.baseTake } : { base_version: currentDraft(c, ui)?.version };
+  const data = await run(() => api('POST', cutPath('/drafts/run'), { instruction: ui.instruction, seconds: Number(ui.seconds) || null, fresh, ...base }));
+  if (!data) return;
+  Object.assign(ui, { instruction: '', baseTake: null, version: null, editing: false });
+  applyCut(data);
+}
+
+const changes = {
+  mode: async (el) => applyCut(await run(() => api('PUT', cutPath('/mode'), { mode: el.value }))),
+  resolution: (el) => { cutUi().resolution = el.value; ensureEstimate(); },
+  use: async (el) => applyCut(await run(() => api('PATCH', cutPath(`/inputs/${el.dataset.id}`), { use: el.checked }))),
+  log: (el) => { state.ui.log[el.dataset.key] = el.value; loadLog(false); },
+  setting: async (el) => {
+    await saveSetting({ [el.dataset.key]: el.dataset.number ? Number(el.value || 0) : el.value.trim() });
+    if (['mk_url', 'd3d_url', 'work_dir'].includes(el.dataset.key)) { state.data.connections = await api('GET', '/api/connections'); renderSettings(); }
+    if (el.dataset.key === 'morphic_client_id_url') { state.data.morphic = await api('GET', '/api/morphic/status'); renderSettings(); }
+  },
+  cli: (el) => saveSetting({ cli: el.value }, `${CLI_NAME[el.value]}로 프롬프트를 만듭니다`),
+  model: (el) => saveSetting({ models: { [el.dataset.cli]: el.value.trim() } }),
+  skill: (el) => saveSetting({ skills: { [el.dataset.mode]: el.value } }),
+  'project-choose': (el) => { state.ui.settings.chosen = el.value; renderSettings(); },
+};
+
+const submits = {
+  'open-cut': (form) => { location.hash = `#/cut/${enc(form.scene.value.trim().toUpperCase())}/${Number(form.cut.value)}`; },
+  'add-file': async (form) => {
+    const body = new FormData(form);
+    for (const key of ['shot', 'character_id']) if (!body.get(key)) body.delete(key);
+    const data = await run(() => api('POST', cutPath('/files'), body), '파일을 추가했습니다');
+    if (data) { form.reset(); applyCut(data); }
+  },
+  'project-search': async () => {
+    const ui = state.ui.settings;
+    try {
+      ui.projects = await api('GET', `/api/morphic/projects?query=${enc(ui.query)}`);
+      ui.projectError = '';
+    } catch (error) {
+      ui.projects = null;
+      ui.projectError = error.message;
+    }
+    renderSettings();
+  },
+  'project-manual': async (form) => {
+    const match = form.url.value.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
+    if (!match) { toast('프로젝트 ID를 찾지 못했습니다. Morphic 프로젝트 화면의 주소를 그대로 붙여 넣어 주세요.', true); return; }
+    if (await saveSetting({ morphic_project_id: match[0].toLowerCase(), morphic_project_name: form.name.value.trim() }, `프로젝트를 ${form.name.value.trim()}(으)로 정했습니다`)) form.reset();
+  },
+};
+
+document.addEventListener('click', (event) => {
+  const el = event.target.closest('[data-act]');
+  if (el && !el.disabled && actions[el.dataset.act]) actions[el.dataset.act](el);
+});
+document.addEventListener('change', (event) => {
+  const el = event.target.closest('[data-change]');
+  if (el && changes[el.dataset.change]) changes[el.dataset.change](el);
+});
+document.addEventListener('input', (event) => {
+  const el = event.target.closest('[data-input]');
+  if (!el) return;
+  const bag = state.route.page === 'cut' ? cutUi() : state.ui[state.route.page] || {};
+  bag[el.dataset.input] = el.value;
+});
+document.addEventListener('submit', (event) => {
+  const form = event.target.closest('[data-submit]');
+  if (!form) return;
+  event.preventDefault();
+  submits[form.dataset.submit]?.(form);
+});
+
+// 주기적 갱신 -------------------------------------------------------------------
+const loaders = { board: loadBoard, cut: loadCut, log: loadLog, settings: loadSettings };
+let busy = false;
+
+async function refresh(first = false) {
+  if (busy && !first) return;
+  busy = true;
+  const route = state.route;
+  try {
+    await loadHeader();
+    await loaders[route.page](first, route);
+  } catch (error) {
+    console.error(error);
+    if (first && route === state.route) view.innerHTML = `<div class="page"><p class="note fail">${esc(error.message)}</p><p><a href="#/">씬 보드로</a></p></div>`;
+  } finally {
+    busy = false;
+  }
+}
+
+function tick() {
+  if (document.hidden || dialog.open) return;
+  const page = state.route.page;
+  const typing = ['TEXTAREA', 'INPUT', 'SELECT'].includes(document.activeElement?.tagName);
+  if (page === 'settings') {
+    if (state.data.morphic?.login_in_progress && !typing) refresh();
+    else loadHeader();
+    return;
+  }
+  // 컷 화면은 입력 내용과 커서를 지키며 다시 그리므로 쓰는 중에도 갱신한다.
+  if (page === 'log' || (page === 'board' && typing)) { loadHeader(); return; }
+  refresh();
+}
+
+window.addEventListener('hashchange', navigate);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) tick(); });
+setInterval(tick, 3000);
+navigate();

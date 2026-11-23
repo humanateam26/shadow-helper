@@ -1,0 +1,165 @@
+"""환경설정. 이 PC에만 저장한다."""
+
+from __future__ import annotations
+
+import json
+import threading
+from copy import deepcopy
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from . import paths
+
+CLIS = ("claude", "codex", "gemini")
+
+# CLI별로 받는 effort 값. gemini에는 effort 옵션이 없다.
+EFFORTS = {
+    "claude": ["low", "medium", "high", "max"],
+    "codex": ["low", "medium", "high"],
+    "gemini": [],
+}
+
+DEFAULTS: dict[str, Any] = {
+    "cli": "claude",
+    "models": {"claude": "", "codex": "", "gemini": ""},  # 빈 값이면 CLI 기본값
+    "efforts": {"claude": "high", "codex": "high", "gemini": ""},
+    "skills": {"i2v": "seedance25-i2v", "v2v": "seedance25-v2v"},
+    "morphic_project_id": "",
+    "morphic_project_name": "",
+    "morphic_client_id_url": "",
+    "pending_project": None,  # 에이전트가 요청한 프로젝트 변경. 앱에서 확정해야 반영된다.
+    "mk_url": "",
+    "d3d_url": "",
+    "work_dir": "",
+    "default_resolution": "720p",
+    "daily_credit_limit": 0,  # 0이면 한도 없음
+}
+
+RESOLUTIONS = ("480p", "720p", "1080p")
+
+
+class SettingsError(ValueError):
+    pass
+
+
+class Settings:
+    def __init__(self, file: Path | None = None):
+        self._file = file or paths.settings_file()
+        self._lock = threading.Lock()
+        self._data = self._load()
+
+    def _load(self) -> dict[str, Any]:
+        data = deepcopy(DEFAULTS)
+        if self._file.exists():
+            try:
+                stored = json.loads(self._file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                stored = {}
+            for key, value in stored.items():
+                if key not in data:
+                    continue
+                if isinstance(data[key], dict) and isinstance(value, dict):
+                    data[key].update(value)
+                else:
+                    data[key] = value
+        return data
+
+    def _save(self) -> None:
+        self._file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self._file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self._data, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(self._file)
+
+    # 읽기 -----------------------------------------------------------------
+    def all(self) -> dict[str, Any]:
+        with self._lock:
+            data = deepcopy(self._data)
+        data["work_dir"] = str(self.work_dir())
+        data["efforts_allowed"] = EFFORTS
+        data["project_set"] = bool(data["morphic_project_id"])
+        return data
+
+    def get(self, key: str) -> Any:
+        with self._lock:
+            return deepcopy(self._data[key])
+
+    def work_dir(self) -> Path:
+        with self._lock:
+            raw = self._data["work_dir"]
+        path = Path(raw) if raw else paths.default_work_dir()
+        return path
+
+    def model(self, cli: str | None = None) -> str:
+        cli = cli or self.get("cli")
+        return self.get("models").get(cli, "")
+
+    def effort(self, cli: str | None = None) -> str:
+        cli = cli or self.get("cli")
+        return self.get("efforts").get(cli, "")
+
+    # 쓰기 -----------------------------------------------------------------
+    def update(self, changes: dict[str, Any], *, from_agent: bool = False) -> dict[str, Any]:
+        """설정을 바꾼다.
+
+        Morphic 프로젝트는 다른 작업자의 프로젝트에 들어가는 사고를 막는 유일한 지점이라,
+        에이전트가 요청하면 바로 바꾸지 않고 pending_project에 올려 두고 앱에서 확정하게 한다.
+        """
+        with self._lock:
+            data = self._data
+            for key, value in changes.items():
+                if key in ("morphic_project_id", "morphic_project_name"):
+                    continue
+                if key not in DEFAULTS or key == "pending_project":
+                    raise SettingsError(f"알 수 없는 설정입니다: {key}")
+                if key == "cli":
+                    if value not in CLIS:
+                        raise SettingsError(f"cli는 {', '.join(CLIS)} 중 하나여야 합니다.")
+                    data["cli"] = value
+                elif key in ("models", "efforts", "skills"):
+                    if not isinstance(value, dict):
+                        raise SettingsError(f"{key}는 객체여야 합니다.")
+                    for sub, sub_value in value.items():
+                        if key == "efforts" and sub_value and sub_value not in EFFORTS.get(sub, []):
+                            allowed = ", ".join(EFFORTS.get(sub, [])) or "없음"
+                            raise SettingsError(f"{sub}의 effort는 다음 중 하나여야 합니다: {allowed}")
+                        data[key][sub] = str(sub_value)
+                elif key == "default_resolution":
+                    if value not in RESOLUTIONS:
+                        raise SettingsError(f"해상도는 {', '.join(RESOLUTIONS)} 중 하나여야 합니다.")
+                    data[key] = value
+                elif key == "daily_credit_limit":
+                    number = int(value)
+                    if number < 0:
+                        raise SettingsError("하루 크레딧 한도는 0 이상이어야 합니다.")
+                    data[key] = number
+                elif key in ("mk_url", "d3d_url", "morphic_client_id_url"):
+                    data[key] = str(value).strip().rstrip("/")
+                else:
+                    data[key] = str(value).strip()
+
+            if "morphic_project_id" in changes:
+                project_id = str(changes["morphic_project_id"]).strip()
+                name = str(changes.get("morphic_project_name", "")).strip()
+                if from_agent:
+                    data["pending_project"] = {
+                        "id": project_id,
+                        "name": name,
+                        "requested_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    }
+                else:
+                    data["morphic_project_id"] = project_id
+                    data["morphic_project_name"] = name
+                    data["pending_project"] = None
+            self._save()
+        return self.all()
+
+    def confirm_pending_project(self, accept: bool) -> dict[str, Any]:
+        with self._lock:
+            pending = self._data.get("pending_project")
+            if pending and accept:
+                self._data["morphic_project_id"] = pending["id"]
+                self._data["morphic_project_name"] = pending["name"]
+            self._data["pending_project"] = None
+            self._save()
+        return self.all()

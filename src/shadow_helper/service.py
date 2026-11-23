@@ -1,0 +1,1219 @@
+"""코어. 앱 화면(REST)과 에이전트 도구(MCP)가 모두 이 클래스 하나를 거친다.
+
+그래서 어느 쪽에서 무엇을 하든 같은 기록에 쌓이고, 다른 쪽에서 바로 보인다.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import shutil
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable
+
+import httpx
+
+from . import clis, d3d, media, mk, morphic, paths, pricing, prompts
+from .settings import EFFORTS, Settings
+from .store import RUNNING, Store, cut_label, cut_number, now_iso, summarize
+
+FINAL = ("done", "failed", "cancelled")
+
+
+class ServiceError(Exception):
+    def __init__(self, message: str, status: int = 400, **extra: Any):
+        super().__init__(message)
+        self.status = status
+        self.extra = extra
+
+
+def _file_url(scene: str, label: str, file: str) -> str:
+    return f"/files/{scene}/{label}/{file}"
+
+
+class Service:
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        *,
+        port: int = 8765,
+        mk_transport: httpx.AsyncBaseTransport | None = None,
+        d3d_transport: httpx.AsyncBaseTransport | None = None,
+        morphic_client: Any = None,
+        cli_runner: Callable[..., clis.RunResult] | None = None,
+        poll_interval_s: float = 2.0,
+    ):
+        self.settings = settings or Settings()
+        self.port = port
+        self.store = Store(self.settings.work_dir)
+        self._mk_transport = mk_transport
+        self._d3d_transport = d3d_transport
+        self.morphic = morphic_client or morphic.Morphic(
+            lambda: self.settings.get("morphic_client_id_url"), lambda: self.port
+        )
+        self._cli_runner = cli_runner or clis.run
+        self._poll = poll_interval_s
+        self._activities: dict[str, dict[str, Any]] = {}
+        self._tasks: set[asyncio.Task] = set()
+        self._cli_cache: tuple[float, list[dict]] | None = None
+        self._cli_tests: dict[str, dict] = {}
+        self._scene_cache: dict[str, tuple[float, dict]] = {}
+
+    # 공통 -------------------------------------------------------------------
+    def _mk(self) -> mk.MkClient:
+        try:
+            return mk.MkClient(self.settings.get("mk_url"), transport=self._mk_transport)
+        except mk.MkError as error:
+            raise ServiceError(str(error), 409) from error
+
+    def _d3d(self) -> d3d.D3dClient:
+        try:
+            return d3d.D3dClient(self.settings.get("d3d_url"), transport=self._d3d_transport)
+        except d3d.D3dError as error:
+            raise ServiceError(str(error), 409) from error
+
+    def _activity(self, kind: str, scene: str, cut: int | str, title: str) -> dict[str, Any]:
+        activity = {
+            "id": uuid.uuid4().hex[:10],
+            "kind": kind,
+            "scene": scene,
+            "cut": cut_label(cut),
+            "title": title,
+            "status": "running",
+            "stage": "",
+            "progress": None,
+            "error": None,
+            "started_at": now_iso(),
+            "finished_at": None,
+        }
+        self._activities[activity["id"]] = activity
+        if len(self._activities) > 80:
+            for key in list(self._activities)[: len(self._activities) - 80]:
+                if self._activities[key]["status"] != "running":
+                    self._activities.pop(key, None)
+        return activity
+
+    def _spawn(self, activity: dict[str, Any], work: Callable[[], Any]) -> None:
+        async def runner() -> None:
+            try:
+                await work()
+                activity["status"] = "done"
+            except Exception as error:  # 배경 작업의 실패는 기록으로 남기고 앱은 계속 돈다
+                activity["status"] = "error"
+                activity["error"] = str(error)
+            finally:
+                activity["finished_at"] = now_iso()
+
+        task = asyncio.create_task(runner())
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    def activities(self, scene: str | None = None, cut: int | str | None = None) -> list[dict[str, Any]]:
+        items = list(self._activities.values())
+        if scene is not None:
+            items = [a for a in items if a["scene"] == scene]
+        if cut is not None:
+            items = [a for a in items if a["cut"] == cut_label(cut)]
+        return sorted(items, key=lambda a: a["started_at"], reverse=True)
+
+    def _busy(self, scene: str, label: str) -> bool:
+        return any(a["status"] == "running" and a["scene"] == scene and a["cut"] == label for a in self._activities.values())
+
+    async def wait_idle(self, timeout_s: float = 60.0) -> None:
+        """테스트용: 배경 작업이 모두 끝날 때까지 기다린다."""
+        deadline = time.monotonic() + timeout_s
+        while self._tasks and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+
+    # 씬과 컷 ----------------------------------------------------------------
+    async def _mk_scene(self, code: str, *, fresh: bool = False) -> dict[str, Any] | None:
+        if not self.settings.get("mk_url"):
+            return None
+        cached = self._scene_cache.get(code)
+        if cached and not fresh and time.monotonic() - cached[0] < 60:
+            return cached[1]
+        client = self._mk()
+        try:
+            detail = await client.scene(code)
+        finally:
+            await client.aclose()
+        self._scene_cache[code] = (time.monotonic(), detail)
+        return detail
+
+    async def scenes(self) -> dict[str, Any]:
+        local: dict[str, list[dict]] = {scene: self.store.list_cuts(scene) for scene in self.store.list_scenes()}
+        remote: list[dict[str, Any]] = []
+        source = {"ok": False, "error": None, "configured": bool(self.settings.get("mk_url"))}
+        if source["configured"]:
+            client = self._mk()
+            try:
+                remote = await client.scenes()
+                source["ok"] = True
+            except mk.MkError as error:
+                source["error"] = str(error)
+            finally:
+                await client.aclose()
+        codes = list(dict.fromkeys([s["code"] for s in remote] + list(local)))
+        titles = {s["code"]: s.get("title") or "" for s in remote}
+        scenes = []
+        for code in codes:
+            cuts = local.get(code, [])
+            scenes.append(
+                {
+                    "code": code,
+                    "title": titles.get(code, ""),
+                    "worked": len(cuts),
+                    "picked": sum(1 for c in cuts if c.get("picked")),
+                    "in_master_keyframe": code in titles,
+                }
+            )
+        return {"scenes": scenes, "master_keyframe": source}
+
+    async def cuts(self, scene: str) -> dict[str, Any]:
+        records = {c["cut"]: c for c in self.store.list_cuts(scene)}
+        remote_cuts: list[dict[str, Any]] = []
+        source = {"ok": False, "error": None, "configured": bool(self.settings.get("mk_url"))}
+        title = ""
+        if source["configured"]:
+            try:
+                detail = await self._mk_scene(scene)
+                remote_cuts = (detail or {}).get("cuts", [])
+                title = (detail or {}).get("title") or ""
+                source["ok"] = True
+            except (mk.MkError, ServiceError) as error:
+                source["error"] = str(error)
+        numbers = sorted({int(c["number"]) for c in remote_cuts} | set(records))
+        by_number = {int(c["number"]): c for c in remote_cuts}
+        cuts = []
+        for number in numbers:
+            record = records.get(number) or self.store.load(scene, number)
+            summary = summarize(record, busy=self._busy(scene, record["label"]))
+            remote = by_number.get(number)
+            if remote:
+                summary["title"] = summary["title"] or remote.get("title") or ""
+                summary["runtime_seconds"] = summary["runtime_seconds"] or remote.get("runtime_seconds")
+                summary["shot_count"] = len(remote.get("variations", []))
+                summary["removed_from_conti"] = bool(remote.get("removed_from_conti"))
+            summary["thumb_url"] = self._thumb_url(record, summary)
+            cuts.append(summary)
+        counts: dict[str, int] = {}
+        for item in cuts:
+            counts[item["group"]] = counts.get(item["group"], 0) + 1
+        return {"scene": scene, "title": title, "cuts": cuts, "counts": counts, "master_keyframe": source}
+
+    def _thumb_url(self, record: dict[str, Any], summary: dict[str, Any]) -> str | None:
+        input_id = summary.get("thumb_input")
+        if not input_id:
+            return None
+        item = next((i for i in record["inputs"] if i["id"] == input_id), None)
+        return _file_url(record["scene"], record["label"], item["file"]) if item and item.get("file") else None
+
+    def _default_seconds(self, record: dict[str, Any]) -> int:
+        length = record.get("runtime_seconds")
+        if not length:
+            videos = [i for i in record["inputs"] if i["kind"] in prompts.VIDEO_KINDS and (i.get("meta") or {}).get("duration")]
+            length = videos[-1]["meta"]["duration"] if videos else 5
+        return max(pricing.MIN_SECONDS, min(pricing.MAX_SECONDS, int(round(float(length)))))
+
+    def _estimate(self, record: dict[str, Any], resolution: str, seconds: int) -> dict[str, Any]:
+        refs = prompts.ordered_refs(record)
+        durations = []
+        for ref in refs:
+            if ref["media"] == "video":
+                item = next(i for i in record["inputs"] if i["id"] == ref["input_id"])
+                durations.append(float((item.get("meta") or {}).get("duration") or seconds))
+        result = pricing.estimate(resolution, seconds, durations)
+        result.update({"resolution": resolution, "seconds": seconds, "model": pricing.MODEL})
+        return result
+
+    def cut(self, scene: str, cut: int | str) -> dict[str, Any]:
+        record = self.store.load(scene, cut)
+        label = record["label"]
+        mode = prompts.infer_mode(record)
+        for item in record["inputs"]:
+            item["url"] = _file_url(scene, label, item["file"]) if item.get("file") else None
+            item["label"] = prompts.KIND_LABEL.get(item["kind"], item["kind"])
+        refs = prompts.ordered_refs(record, mode)
+        tags = {ref["input_id"]: ref["tag"] for ref in refs}
+        for item in record["inputs"]:
+            item["tag"] = tags.get(item["id"])
+        previous_prompt = ""
+        for take in record["takes"]:
+            take["url"] = _file_url(scene, label, take["file"]) if take.get("file") else None
+            take["diff"] = prompts.diff(previous_prompt, take["prompt_en"]) if previous_prompt else []
+            previous_prompt = take["prompt_en"]
+        drafts = record["drafts"]
+        for index, draft in enumerate(drafts):
+            draft["diff"] = prompts.diff(drafts[index - 1]["prompt_en"], draft["prompt_en"]) if index else []
+        seconds = self._default_seconds(record)
+        resolution = self.settings.get("default_resolution")
+        record.update(
+            {
+                "mode_resolved": mode,
+                "refs": refs,
+                "summary": summarize(record, busy=self._busy(scene, label)),
+                "seconds_default": seconds,
+                "estimate": self._estimate(record, resolution, seconds),
+                "skill": self.settings.get("skills").get(mode, ""),
+                "activities": self.activities(scene, label)[:10],
+                "folder": str(self.store.cut_dir(scene, cut)),
+                "project": {
+                    "id": self.settings.get("morphic_project_id"),
+                    "name": self.settings.get("morphic_project_name"),
+                },
+            }
+        )
+        return record
+
+    # 자료 -------------------------------------------------------------------
+    def _add_input(self, data: dict[str, Any], **fields: Any) -> dict[str, Any]:
+        item = {
+            "id": self.store.next_input_id(data),
+            "kind": fields.pop("kind"),
+            "title": fields.pop("title", ""),
+            "file": fields.pop("file", None),
+            "source": fields.pop("source", ""),
+            "source_ref": fields.pop("source_ref", None),
+            "shot": fields.pop("shot", None),
+            "shot_order": fields.pop("shot_order", 0),
+            "character_id": fields.pop("character_id", None),
+            "parent": fields.pop("parent", None),
+            "meta": fields.pop("meta", {}),
+            "status": fields.pop("status", "ready"),
+            "use": fields.pop("use", True),
+            "job": fields.pop("job", None),
+            "error": None,
+            "morphic": None,
+            "created_at": now_iso(),
+        }
+        item.update(fields)
+        data["inputs"].append(item)
+        return item
+
+    def _write_input_file(self, scene: str, cut: int | str, name: str, content: bytes) -> str:
+        relative = f"inputs/{name}"
+        target = self.store.resolve(scene, cut, relative)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+        return relative
+
+    async def fetch_materials(self, scene: str, cut: int | str) -> dict[str, Any]:
+        """master-keyframe에서 이 컷의 콘티, 앵커샷, 원본 영상, 캐릭터 시트를 가져온다."""
+        number = cut_number(cut)
+        existing = self.store.load(scene, cut)
+        have = {i.get("source_ref") for i in existing["inputs"] if i.get("source_ref")}
+        client = self._mk()
+        downloads: list[dict[str, Any]] = []
+        try:
+            detail = await client.scene(scene)
+            self._scene_cache[scene] = (time.monotonic(), detail)
+            remote = next((c for c in detail.get("cuts", []) if int(c["number"]) == number), None)
+            if remote is None:
+                raise ServiceError(f"master-keyframe의 {scene}에 컷 {number}이 없습니다.", 404)
+            variations = list(remote.get("variations", []))
+            order = remote.get("view_order") or []
+            variations.sort(key=lambda v: order.index(v["id"]) if v["id"] in order else len(order))
+            shots = []
+            for index, variation in enumerate(variations):
+                label = variation.get("label") or variation.get("display_code") or variation["id"]
+                resources = await client.variation_resources(variation["id"])
+                artifact_id, level = mk.pick_anchor(resources)
+                shot = {key: variation.get(key) for key, _ in prompts.CONTI_FIELDS}
+                shot.update(
+                    {
+                        "variation_id": variation["id"],
+                        "label": label,
+                        "display_code": variation.get("display_code"),
+                        "runtime_seconds": variation.get("runtime_seconds"),
+                        "workflow_status": variation.get("workflow_status"),
+                        "anchor_level": mk.ANCHOR_LEVELS.get(level),
+                        "summary": await client.shot_observation(variation["id"]),
+                    }
+                )
+                shots.append(shot)
+                if artifact_id and f"mk:artifact:{artifact_id}" not in have:
+                    content, media_type = await client.artifact_content(artifact_id)
+                    downloads.append(
+                        {
+                            "kind": "anchor",
+                            "title": f"앵커샷 {label} ({mk.ANCHOR_LEVELS.get(level)})",
+                            "shot": label,
+                            "shot_order": index,
+                            "source_ref": f"mk:artifact:{artifact_id}",
+                            "content": content,
+                            "ext": media.EXT_FOR_TYPE.get(media_type, ".png"),
+                            "use": True,
+                        }
+                    )
+                video = mk.source_video(resources)
+                if video and f"mk:artifact:{video['id']}" not in have:
+                    content, media_type = await client.artifact_content(video["id"])
+                    downloads.append(
+                        {
+                            "kind": "previz",
+                            "title": f"원본 영상 {label}",
+                            "shot": label,
+                            "shot_order": index,
+                            "source_ref": f"mk:artifact:{video['id']}",
+                            "content": content,
+                            "ext": media.EXT_FOR_TYPE.get(media_type, ".mp4"),
+                            "use": False,
+                        }
+                    )
+            characters: list[dict[str, Any]] = []
+            try:
+                characters = mk.characters_for_cut(await client.references(scene), number)
+            except mk.MkError:
+                characters = []
+            for character in characters[:12]:
+                ref = f"mk:ref:{character['relative_path']}"
+                if ref in have:
+                    continue
+                try:
+                    content, media_type = await client.reference_file(scene, character["relative_path"])
+                except mk.MkError:
+                    continue
+                downloads.append(
+                    {
+                        "kind": "sheet",
+                        "title": f"캐릭터 시트 {character['character_id']}",
+                        "character_id": character["character_id"],
+                        "source_ref": ref,
+                        "content": content,
+                        "ext": media.EXT_FOR_TYPE.get(media_type, Path(character["relative_path"]).suffix or ".png"),
+                        # 컷 범위가 등록돼 있지 않으면 씬의 캐릭터가 전부 오므로, 쓸 것은 작업자가 고른다.
+                        "use": character["in_range"] is True,
+                    }
+                )
+        except mk.MkError as error:
+            raise ServiceError(str(error), 502) from error
+        finally:
+            await client.aclose()
+
+        def apply(data: dict[str, Any]) -> None:
+            data["title"] = remote.get("title") or data.get("title") or ""
+            data["runtime_seconds"] = remote.get("runtime_seconds") or data.get("runtime_seconds")
+            data["materials"] = {
+                "fetched_at": now_iso(),
+                "shots": shots,
+                "characters": [{"character_id": c["character_id"], "relative_path": c["relative_path"]} for c in characters],
+            }
+            for item in downloads:
+                content = item.pop("content")
+                ext = item.pop("ext")
+                input_id = self.store.next_input_id(data)
+                name = f"{item['kind']}_{input_id}{ext}"
+                relative = self._write_input_file(scene, cut, name, content)
+                meta = media.info(self.store.resolve(scene, cut, relative))
+                self._add_input(data, file=relative, source="master-keyframe", meta=meta, **item)
+
+        self.store.mutate(scene, cut, apply)
+        return self.cut(scene, cut)
+
+    def add_file(
+        self,
+        scene: str,
+        cut: int | str,
+        *,
+        kind: str,
+        filename: str,
+        content: bytes | None = None,
+        source_path: str | None = None,
+        shot: str | None = None,
+        character_id: str | None = None,
+    ) -> dict[str, Any]:
+        """작업자 PC의 파일(프리비즈 영상, 직접 만든 앵커샷 등)을 컷에 등록한다."""
+        if kind not in prompts.KIND_LABEL:
+            raise ServiceError(f"알 수 없는 종류입니다: {kind}. 가능한 값: {', '.join(prompts.KIND_LABEL)}")
+        if source_path:
+            source = Path(source_path)
+            if not source.is_file():
+                raise ServiceError(f"파일을 찾을 수 없습니다: {source_path}", 404)
+            filename = filename or source.name
+        elif content is None:
+            raise ServiceError("파일 내용이 없습니다.")
+        suffix = Path(filename).suffix.lower()
+        wants_video = kind in prompts.VIDEO_KINDS
+        if wants_video and suffix not in media.VIDEO_EXT:
+            raise ServiceError(f"{prompts.KIND_LABEL[kind]}은 영상 파일(mp4, mov, webm, mkv)이어야 합니다.")
+        if not wants_video and suffix not in media.IMAGE_EXT:
+            raise ServiceError(f"{prompts.KIND_LABEL[kind]}은 이미지 파일(png, jpg, webp)이어야 합니다.")
+
+        def apply(data: dict[str, Any]) -> None:
+            input_id = self.store.next_input_id(data)
+            relative = f"inputs/{kind}_{input_id}{suffix}"
+            target = self.store.resolve(scene, cut, relative)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if source_path:
+                shutil.copyfile(source_path, target)
+            else:
+                target.write_bytes(content or b"")
+            self._add_input(
+                data,
+                kind=kind,
+                title=f"{prompts.KIND_LABEL[kind]} · {Path(filename).name}",
+                file=relative,
+                source="작업자 파일",
+                shot=shot,
+                character_id=character_id,
+                meta=media.info(target),
+                use=kind != "previz",
+            )
+
+        self.store.mutate(scene, cut, apply)
+        return self.cut(scene, cut)
+
+    def update_input(self, scene: str, cut: int | str, input_id: str, *, use: bool | None = None, remove: bool = False) -> dict[str, Any]:
+        def apply(data: dict[str, Any]) -> None:
+            item = next((i for i in data["inputs"] if i["id"] == input_id), None)
+            if item is None:
+                raise ServiceError("없는 입력입니다.", 404)
+            if remove:
+                if item.get("status") in RUNNING:
+                    raise ServiceError("처리 중인 입력은 지울 수 없습니다.", 409)
+                data["inputs"].remove(item)
+            elif use is not None:
+                item["use"] = bool(use)
+
+        self.store.mutate(scene, cut, apply)
+        return self.cut(scene, cut)
+
+    def set_mode(self, scene: str, cut: int | str, mode: str) -> dict[str, Any]:
+        if mode not in ("i2v", "v2v", ""):
+            raise ServiceError("방식은 i2v 또는 v2v여야 합니다.")
+        self.store.mutate(scene, cut, lambda data: data.update({"mode": mode}))
+        return self.cut(scene, cut)
+
+    # 전처리 (depth-your-3d) --------------------------------------------------
+    async def start_prep(self, scene: str, cut: int | str, operation: str, input_id: str, options: dict[str, Any] | None = None) -> dict[str, Any]:
+        spec = d3d.OPERATIONS.get(operation)
+        if spec is None:
+            raise ServiceError(f"전처리 종류는 {', '.join(d3d.OPERATIONS)} 중 하나여야 합니다.")
+        if not self.settings.get("d3d_url"):
+            raise ServiceError("depth-your-3d 주소가 설정되지 않았습니다. 환경설정에서 입력해 주세요.", 409)
+        record = self.store.load(scene, cut)
+        source = next((i for i in record["inputs"] if i["id"] == input_id), None)
+        if source is None or not source.get("file") or source.get("status") != "ready":
+            raise ServiceError("전처리할 입력을 찾을 수 없습니다.", 404)
+        source_is_video = source["kind"] in prompts.VIDEO_KINDS
+        if (spec["media"] == "video") != source_is_video:
+            raise ServiceError(f"{spec['label']}은 {'영상' if spec['media'] == 'video' else '이미지'}에만 쓸 수 있습니다.")
+        created: dict[str, Any] = {}
+
+        def apply(data: dict[str, Any]) -> None:
+            created.update(
+                self._add_input(
+                    data,
+                    kind=spec["result_kind"],
+                    title=f"{spec['label']} · {source.get('shot') or source.get('title') or ''}".strip(" ·"),
+                    source="depth-your-3d",
+                    shot=source.get("shot"),
+                    shot_order=source.get("shot_order", 0),
+                    parent=source["id"],
+                    status="queued",
+                    use=False,
+                    job={"operation": operation, "id": None, "stage": "업로드 준비", "progress": 0.0, "options": options or {}},
+                )
+            )
+
+        self.store.mutate(scene, cut, apply)
+        activity = self._activity("prep", scene, cut, f"{spec['label']} ({source.get('shot') or source['id']})")
+        self._spawn(activity, lambda: self._run_prep(scene, cut, created["id"], activity))
+        return self.cut(scene, cut)
+
+    def _patch_input(self, scene: str, cut: int | str, input_id: str, change: Callable[[dict[str, Any], dict[str, Any]], None]) -> None:
+        def apply(data: dict[str, Any]) -> None:
+            item = next((i for i in data["inputs"] if i["id"] == input_id), None)
+            if item is not None:
+                change(item, data)
+
+        self.store.mutate(scene, cut, apply)
+
+    async def _run_prep(self, scene: str, cut: int | str, input_id: str, activity: dict[str, Any]) -> None:
+        record = self.store.load(scene, cut)
+        item = next(i for i in record["inputs"] if i["id"] == input_id)
+        operation = item["job"]["operation"]
+        client = self._d3d()
+        try:
+            job_id = item["job"].get("id")
+            if not job_id:
+                source = next(i for i in record["inputs"] if i["id"] == item["parent"])
+                source_path = self.store.resolve(scene, cut, source["file"])
+                activity["stage"] = "업로드"
+                uploaded = await client.upload(source_path)
+                ready = await client.wait_media(uploaded["id"], interval_s=min(self._poll, 1.5))
+                if ready.get("kind") == "video":
+                    fps = float(ready.get("fps") or 0) or None
+                    video_meta = {"duration": ready.get("duration"), "fps": fps, "frames": ready.get("frames")}
+                    if fps and ready.get("cuts"):
+                        video_meta["cut_times"] = [round(frame / fps, 2) for frame in ready["cuts"]]
+                    self._patch_input(scene, cut, source["id"], lambda i, _d: i["meta"].update({k: v for k, v in video_meta.items() if v is not None}))
+                job = await client.start(operation, uploaded["id"], item["job"].get("options"))
+                job_id = job["id"]
+                self._patch_input(scene, cut, input_id, lambda i, _d: (i["job"].update({"id": job_id}), i.update({"status": "running"})))
+            last = (-1.0, "")
+            while True:
+                job = await client.job(job_id)
+                state = (round(float(job.get("progress") or 0), 2), job.get("stage") or "")
+                activity["progress"], activity["stage"] = state
+                if state != last:
+                    last = state
+                    position = job.get("position") or 0
+                    self._patch_input(
+                        scene,
+                        cut,
+                        input_id,
+                        lambda i, _d: i["job"].update({"progress": state[0], "stage": state[1], "position": position}),
+                    )
+                if job["status"] == "done":
+                    output = d3d.pick_output(operation, job.get("outputs") or [])
+                    suffix = Path(output["name"]).suffix or (".mp4" if operation == "blockout" else ".png")
+                    relative = f"inputs/{item['kind']}_{input_id}{suffix}"
+                    await client.download(job_id, output["name"], self.store.resolve(scene, cut, relative))
+                    meta = media.info(self.store.resolve(scene, cut, relative))
+
+                    def finish(i: dict[str, Any], data: dict[str, Any]) -> None:
+                        parent = next((p for p in data["inputs"] if p["id"] == i["parent"]), None)
+                        if parent is not None:
+                            # 영상은 길이·컷 시점을 원본에서 물려받는다.
+                            for key in ("duration", "fps", "frames", "cut_times"):
+                                if key in (parent.get("meta") or {}) and key not in meta:
+                                    meta[key] = parent["meta"][key]
+                            # 같은 샷의 앞 단계는 레퍼런스에서 빼고 새 결과를 쓴다.
+                            parent["use"] = False
+                        i.update({"file": relative, "meta": meta, "status": "ready", "use": True})
+                        i["job"].update({"progress": 1.0, "stage": "완료"})
+
+                    self._patch_input(scene, cut, input_id, finish)
+                    return
+                if job["status"] in ("error", "cancelled"):
+                    raise d3d.D3dError(job.get("error") or "작업이 취소되었습니다.")
+                await asyncio.sleep(self._poll)
+        except Exception as error:
+            message = str(error)
+            self._patch_input(scene, cut, input_id, lambda i, _d: i.update({"status": "error", "error": message}))
+            raise
+        finally:
+            await client.aclose()
+
+    # 프롬프트 초안 -----------------------------------------------------------
+    def _draft_base(self, record: dict[str, Any], base_version: int | None, base_take: str | None, instruction: str) -> tuple[str, int | None, str | None]:
+        if base_take:
+            take = next((t for t in record["takes"] if t["id"] == base_take), None)
+            if take is None:
+                raise ServiceError(f"없는 테이크입니다: {base_take}", 404)
+            return take["prompt_en"], None, base_take
+        if base_version is not None:
+            draft = next((d for d in record["drafts"] if d["version"] == int(base_version)), None)
+            if draft is None:
+                raise ServiceError(f"없는 초안 버전입니다: {base_version}", 404)
+            return draft["prompt_en"], draft["version"], None
+        if instruction.strip() and record["drafts"]:
+            latest = record["drafts"][-1]
+            return latest["prompt_en"], latest["version"], None
+        return "", None, None
+
+    def _append_draft(self, scene: str, cut: int | str, fields: dict[str, Any]) -> dict[str, Any]:
+        saved: dict[str, Any] = {}
+
+        def apply(data: dict[str, Any]) -> None:
+            mode = prompts.infer_mode(data)
+            refs = prompts.ordered_refs(data, mode)
+            draft = {
+                "version": len(data["drafts"]) + 1,
+                "created_at": now_iso(),
+                "mode": mode,
+                "refs": [{"tag": r["tag"], "input_id": r["input_id"], "title": r["title"]} for r in refs],
+                **fields,
+            }
+            data["drafts"].append(draft)
+            saved.update(draft)
+
+        self.store.mutate(scene, cut, apply)
+        return saved
+
+    async def start_draft(
+        self,
+        scene: str,
+        cut: int | str,
+        *,
+        instruction: str = "",
+        base_version: int | None = None,
+        base_take: str | None = None,
+        seconds: int | None = None,
+        fresh: bool = False,
+    ) -> dict[str, Any]:
+        """설정된 CLI로 스킬을 실행해 초안을 만든다. 수정 요청이 있으면 이전 초안을 고친 새 버전을 만든다.
+
+        fresh면 이전 초안을 보지 않고 처음부터 다시 쓴다(instruction은 추가 지시로 쓴다).
+        """
+        record = self.store.load(scene, cut)
+        mode = prompts.infer_mode(record)
+        skill = self.settings.get("skills").get(mode, "")
+        skill_dir = paths.skills_dir() / skill
+        if not (skill_dir / "SKILL.md").is_file():
+            raise ServiceError(f"스킬을 찾을 수 없습니다: skills/{skill}", 409)
+        cli = self.settings.get("cli")
+        if not clis.find(cli) and self._cli_runner is clis.run:
+            raise ServiceError(f"{clis.NAMES[cli]}가 설치되어 있지 않습니다. 환경설정에서 다른 CLI를 고르거나 설치해 주세요.", 409)
+        base_prompt, base_v, base_t = ("", None, None) if fresh else self._draft_base(record, base_version, base_take, instruction)
+        seconds = int(seconds or self._default_seconds(record))
+        refs = prompts.ordered_refs(record, mode)
+        cut_dir = self.store.cut_dir(scene, cut)
+        cut_dir.mkdir(parents=True, exist_ok=True)
+        request = prompts.build_request(
+            record, skill=skill, mode=mode, seconds=seconds, refs=refs, cut_dir=cut_dir, instruction=instruction, base_prompt=base_prompt
+        )
+        model, effort = self.settings.model(cli), self.settings.effort(cli)
+        activity = self._activity("draft", scene, cut, "프롬프트 수정" if base_prompt else "프롬프트 작성")
+        activity["stage"] = f"{clis.NAMES[cli]} 실행 중"
+
+        async def work() -> None:
+            result = await asyncio.to_thread(
+                self._cli_runner, cli, request, model=model, effort=effort, cwd=skill_dir, read_dirs=[cut_dir]
+            )
+            parsed = prompts.parse_output(result.text)
+            if not parsed["prompt_en"]:
+                raise ServiceError("CLI가 프롬프트를 돌려주지 않았습니다.")
+            self._append_draft(
+                scene,
+                cut,
+                {
+                    "source": "cli",
+                    "cli": cli,
+                    "model": model,
+                    "effort": effort,
+                    "skill": skill,
+                    "instruction": instruction.strip(),
+                    "base_version": base_v,
+                    "base_take": base_t,
+                    "seconds": seconds,
+                    "prompt_en": parsed["prompt_en"],
+                    "prompt_ko": parsed["prompt_ko"],
+                    "note": parsed["note"],
+                    "elapsed_s": result.elapsed_s,
+                },
+            )
+
+        self._spawn(activity, work)
+        return {"activity": activity, "cut": self.cut(scene, cut)}
+
+    def brief(self, scene: str, cut: int | str, *, instruction: str = "", base_version: int | None = None, seconds: int | None = None) -> dict[str, Any]:
+        """대화 중인 에이전트가 직접 초안을 쓸 때 필요한 것: 읽을 스킬 파일과, CLI에 주는 것과 같은 작업 요청문."""
+        record = self.store.load(scene, cut)
+        mode = prompts.infer_mode(record)
+        skill = self.settings.get("skills").get(mode, "")
+        skill_dir = paths.skills_dir() / skill
+        if not (skill_dir / "SKILL.md").is_file():
+            raise ServiceError(f"스킬을 찾을 수 없습니다: skills/{skill}", 409)
+        base_prompt, base_v, _ = self._draft_base(record, base_version, None, instruction)
+        seconds = int(seconds or self._default_seconds(record))
+        cut_dir = self.store.cut_dir(scene, cut)
+        request = prompts.build_request(
+            record,
+            skill=skill,
+            mode=mode,
+            seconds=seconds,
+            refs=prompts.ordered_refs(record, mode),
+            cut_dir=cut_dir,
+            instruction=instruction,
+            base_prompt=base_prompt,
+        )
+        references = sorted(str(p) for p in (skill_dir / "references").glob("*") if p.is_file()) if (skill_dir / "references").is_dir() else []
+        return {
+            "skill": skill,
+            "mode": mode,
+            "seconds": seconds,
+            "base_version": base_v,
+            "skill_file": str(skill_dir / "SKILL.md"),
+            "reference_files": references,
+            "request": request,
+        }
+
+    def save_draft(
+        self,
+        scene: str,
+        cut: int | str,
+        *,
+        prompt_en: str,
+        prompt_ko: str = "",
+        instruction: str = "",
+        source: str = "manual",
+        base_version: int | None = None,
+        base_take: str | None = None,
+        seconds: int | None = None,
+        note: str = "",
+        author: str = "",
+    ) -> dict[str, Any]:
+        """직접 고친 초안이나, 대화 중인 에이전트가 스킬로 쓴 초안을 새 버전으로 저장한다."""
+        if not prompt_en.strip():
+            raise ServiceError("영문 프롬프트가 비어 있습니다.")
+        record = self.store.load(scene, cut)
+        _, base_v, base_t = self._draft_base(record, base_version, base_take, instruction or "수정")
+        mode = prompts.infer_mode(record)
+        self._append_draft(
+            scene,
+            cut,
+            {
+                "source": source,
+                "cli": author,
+                "model": "",
+                "effort": "",
+                "skill": self.settings.get("skills").get(mode, ""),
+                "instruction": instruction.strip(),
+                "base_version": base_v,
+                "base_take": base_t,
+                "seconds": int(seconds or self._default_seconds(record)),
+                "prompt_en": prompt_en.strip(),
+                "prompt_ko": prompt_ko.strip(),
+                "note": note.strip(),
+                "elapsed_s": None,
+            },
+        )
+        return self.cut(scene, cut)
+
+    # 생성 (Morphic) ---------------------------------------------------------
+    def _spent_today(self) -> int:
+        today = datetime.now().astimezone().date()
+        total = 0
+        for record in self.store.all_cuts():
+            for take in record["takes"]:
+                try:
+                    created = datetime.fromisoformat(take["created_at"]).date()
+                except (KeyError, ValueError):
+                    continue
+                if created != today or take["status"] in ("failed", "cancelled"):
+                    continue
+                charged = take.get("credits_charged")
+                total += int(charged if charged is not None else take.get("credits_estimated") or 0)
+        return total
+
+    def estimate(self, scene: str, cut: int | str, resolution: str | None = None, seconds: int | None = None) -> dict[str, Any]:
+        record = self.store.load(scene, cut)
+        try:
+            result = self._estimate(record, resolution or self.settings.get("default_resolution"), int(seconds or self._default_seconds(record)))
+        except ValueError as error:
+            raise ServiceError(str(error)) from error
+        limit = int(self.settings.get("daily_credit_limit") or 0)
+        result.update({"spent_today": self._spent_today(), "daily_limit": limit})
+        return result
+
+    async def start_generate(
+        self,
+        scene: str,
+        cut: int | str,
+        *,
+        confirmed_credits: int | None,
+        draft_version: int | None = None,
+        resolution: str | None = None,
+        seconds: int | None = None,
+        force_refs: bool = False,
+    ) -> dict[str, Any]:
+        """Morphic에서 영상을 생성한다. 크레딧을 쓰므로 예상 크레딧을 확인한 값으로 받아야 실행한다."""
+        project_id = self.settings.get("morphic_project_id")
+        if not project_id:
+            raise ServiceError("Morphic 프로젝트가 정해지지 않았습니다. 앱의 환경설정에서 본인 프로젝트를 골라 주세요.", 409)
+        record = self.store.load(scene, cut)
+        if not record["drafts"]:
+            raise ServiceError("프롬프트 초안이 없습니다. 먼저 초안을 만들어 주세요.", 409)
+        draft = record["drafts"][-1] if draft_version is None else next((d for d in record["drafts"] if d["version"] == int(draft_version)), None)
+        if draft is None:
+            raise ServiceError(f"없는 초안 버전입니다: {draft_version}", 404)
+        mode = prompts.infer_mode(record)
+        refs = prompts.ordered_refs(record, mode)
+        if not refs:
+            raise ServiceError("생성에 쓸 레퍼런스가 없습니다. 앵커샷을 먼저 준비해 주세요.", 409)
+        now_map = [(r["tag"], r["input_id"]) for r in refs]
+        draft_map = [(r["tag"], r["input_id"]) for r in draft.get("refs") or []]
+        if draft_map and draft_map != now_map and not force_refs:
+            raise ServiceError(
+                "초안을 만든 뒤 레퍼런스 구성이 바뀌어 @image/@video 번호가 맞지 않습니다. 초안을 다시 만들거나, 그대로 진행하려면 다시 확인해 주세요.",
+                409,
+                refs_changed=True,
+            )
+        estimate = self.estimate(scene, cut, resolution, seconds or draft.get("seconds"))
+        if confirmed_credits is None or int(confirmed_credits) != estimate["total"]:
+            raise ServiceError(
+                f"예상 크레딧은 {estimate['total']}입니다. 이 값을 확인한 뒤 confirmed_credits에 넣어 다시 요청해 주세요.",
+                409,
+                estimate=estimate,
+            )
+        limit = estimate["daily_limit"]
+        if limit and estimate["spent_today"] + estimate["total"] > limit:
+            raise ServiceError(
+                f"하루 한도 {limit} 크레딧을 넘습니다 (오늘 사용 {estimate['spent_today']}, 이번 예상 {estimate['total']}).", 409, estimate=estimate
+            )
+        created: dict[str, Any] = {}
+
+        def apply(data: dict[str, Any]) -> None:
+            take = {
+                "id": self.store.next_take_id(data),
+                "created_at": now_iso(),
+                "draft_version": draft["version"],
+                "prompt_en": draft["prompt_en"],
+                "prompt_ko": draft.get("prompt_ko", ""),
+                "instruction": draft.get("instruction", ""),
+                "mode": mode,
+                "model": pricing.MODEL,
+                "resolution": estimate["resolution"],
+                "seconds": estimate["seconds"],
+                "aspect_ratio": morphic.ASPECT,
+                "refs": [{"tag": r["tag"], "input_id": r["input_id"], "title": r["title"]} for r in refs],
+                "project_id": project_id,
+                "project_name": self.settings.get("morphic_project_name"),
+                "idempotency_key": uuid.uuid4().hex,
+                "generation_id": None,
+                "status": "queued",
+                "stage": "업로드 준비",
+                "error": None,
+                "credits_estimated": estimate["total"],
+                "credits_charged": None,
+                "file": None,
+                "memo": "",
+                "finished_at": None,
+            }
+            data["takes"].append(take)
+            created.update(take)
+
+        self.store.mutate(scene, cut, apply)
+        activity = self._activity("generate", scene, cut, f"{created['id']} 생성")
+        self._spawn(activity, lambda: self._run_generate(scene, cut, created["id"], activity))
+        return {"take": created, "cut": self.cut(scene, cut)}
+
+    def _patch_take(self, scene: str, cut: int | str, take_id: str, fields: dict[str, Any]) -> None:
+        def apply(data: dict[str, Any]) -> None:
+            take = next((t for t in data["takes"] if t["id"] == take_id), None)
+            if take is not None:
+                take.update(fields)
+
+        self.store.mutate(scene, cut, apply)
+
+    async def _run_generate(self, scene: str, cut: int | str, take_id: str, activity: dict[str, Any]) -> None:
+        label = cut_label(cut)
+        try:
+            record = self.store.load(scene, cut)
+            take = next(t for t in record["takes"] if t["id"] == take_id)
+            generation_id = take.get("generation_id")
+            if not generation_id:
+                image_ids: list[str] = []
+                video_ids: list[str] = []
+                for ref in take["refs"]:
+                    item = next(i for i in record["inputs"] if i["id"] == ref["input_id"])
+                    uploaded = item.get("morphic") or {}
+                    if uploaded.get("project_id") != take["project_id"] or not uploaded.get("asset_id"):
+                        activity["stage"] = f"업로드: {ref['title']}"
+                        self._patch_take(scene, cut, take_id, {"stage": activity["stage"]})
+                        name = f"{scene}_{label}_{item['kind']}" + (f"_{item['shot']}" if item.get("shot") else "") + (f"_{item['character_id']}" if item.get("character_id") else "")
+                        asset = await self.morphic.upload(self.store.resolve(scene, cut, item["file"]), name, take["project_id"])
+                        uploaded = {"asset_id": asset["id"], "project_id": take["project_id"], "name": name}
+                        self._patch_input(scene, cut, item["id"], lambda i, _d, u=uploaded: i.update({"morphic": u}))
+                    (video_ids if ref["tag"].startswith("@video") else image_ids).append(uploaded["asset_id"])
+                activity["stage"] = "생성 요청"
+                started = await self.morphic.generate_video(
+                    prompt=take["prompt_en"],
+                    project_id=take["project_id"],
+                    seconds=take["seconds"],
+                    resolution=take["resolution"],
+                    image_asset_ids=image_ids,
+                    video_asset_ids=video_ids,
+                    max_credits=pricing.credit_cap(take["credits_estimated"]),
+                    idempotency_key=take["idempotency_key"],
+                )
+                generation_id = started["generation_id"]
+                fields = {"generation_id": generation_id, "status": "running", "stage": "Morphic 생성 중"}
+                if started.get("estimated_credits") is not None:
+                    fields["credits_estimated"] = int(round(float(started["estimated_credits"])))
+                self._patch_take(scene, cut, take_id, fields)
+            activity["stage"] = "Morphic 생성 중"
+            deadline = time.monotonic() + 45 * 60
+            while True:
+                states = await self.morphic.wait([generation_id], wait_seconds=30)
+                state = states[0] if states else {"status": None}
+                status = morphic.STATUS_MAP.get(str(state.get("status")), "running")
+                if status == "done":
+                    video = next((a for a in state.get("assets") or [] if a.get("type") == "video"), None) or next(iter(state.get("assets") or []), None)
+                    if not video or not video.get("url"):
+                        raise morphic.MorphicError("생성은 끝났지만 결과 영상을 찾지 못했습니다.")
+                    relative = f"takes/{take_id}.mp4"
+                    await self.morphic.download(video["url"], self.store.resolve(scene, cut, relative))
+                    charged = state.get("credits_charged")
+                    if charged is None:
+                        try:
+                            charged = (await self.morphic.call("get_generation_status", {"generation_id": generation_id})).get("credits_charged")
+                        except Exception:
+                            charged = None
+                    self._patch_take(
+                        scene,
+                        cut,
+                        take_id,
+                        {
+                            "status": "done",
+                            "stage": "완료",
+                            "file": relative,
+                            "asset_id": video.get("id"),
+                            "studio_url": video.get("studio_url"),
+                            "credits_charged": int(round(float(charged))) if charged is not None else None,
+                            "meta": media.info(self.store.resolve(scene, cut, relative)),
+                            "finished_at": now_iso(),
+                        },
+                    )
+                    return
+                if status in ("failed", "cancelled"):
+                    raise morphic.MorphicError(state.get("error_message") or ("생성이 취소되었습니다." if status == "cancelled" else "Morphic에서 생성에 실패했습니다."))
+                if time.monotonic() > deadline:
+                    raise morphic.MorphicError("45분이 지나도 생성이 끝나지 않았습니다. Morphic에서 상태를 확인해 주세요.")
+                if self._poll < 1:
+                    await asyncio.sleep(self._poll)
+        except Exception as error:
+            self._patch_take(scene, cut, take_id, {"status": "failed", "stage": "실패", "error": str(error), "credits_charged": 0, "finished_at": now_iso()})
+            raise
+
+    async def resume_pending(self) -> int:
+        """앱을 다시 켰을 때, 끝나지 않은 전처리와 생성을 이어서 지켜본다."""
+        resumed = 0
+        for record in self.store.all_cuts():
+            scene, label = record["scene"], record["label"]
+            for item in record["inputs"]:
+                if item.get("status") not in RUNNING:
+                    continue
+                if (item.get("job") or {}).get("id") and self.settings.get("d3d_url"):
+                    activity = self._activity("prep", scene, label, f"{item.get('title') or item['kind']} (이어서 확인)")
+                    self._spawn(activity, lambda s=scene, c=label, i=item["id"], a=activity: self._run_prep(s, c, i, a))
+                    resumed += 1
+                else:
+                    self._patch_input(scene, label, item["id"], lambda i, _d: i.update({"status": "error", "error": "앱이 꺼지면서 중단되었습니다."}))
+            for take in record["takes"]:
+                if take["status"] not in RUNNING:
+                    continue
+                if take.get("generation_id"):
+                    activity = self._activity("generate", scene, label, f"{take['id']} 생성 (이어서 확인)")
+                    self._spawn(activity, lambda s=scene, c=label, t=take["id"], a=activity: self._run_generate(s, c, t, a))
+                    resumed += 1
+                else:
+                    self._patch_take(scene, label, take["id"], {"status": "failed", "stage": "실패", "error": "생성 요청 전에 앱이 꺼졌습니다. 과금되지 않았습니다.", "credits_charged": 0})
+        return resumed
+
+    # 채택, 메모 --------------------------------------------------------------
+    def pick(self, scene: str, cut: int | str, take_id: str | None) -> dict[str, Any]:
+        def apply(data: dict[str, Any]) -> None:
+            if take_id is None:
+                data["picked"] = None
+                return
+            take = next((t for t in data["takes"] if t["id"] == take_id), None)
+            if take is None:
+                raise ServiceError(f"없는 테이크입니다: {take_id}", 404)
+            if take["status"] != "done":
+                raise ServiceError("완료된 테이크만 채택할 수 있습니다.", 409)
+            data["picked"] = take_id
+
+        self.store.mutate(scene, cut, apply)
+        return self.cut(scene, cut)
+
+    def memo(self, scene: str, cut: int | str, take_id: str, text: str) -> dict[str, Any]:
+        def apply(data: dict[str, Any]) -> None:
+            take = next((t for t in data["takes"] if t["id"] == take_id), None)
+            if take is None:
+                raise ServiceError(f"없는 테이크입니다: {take_id}", 404)
+            take["memo"] = text.strip()
+
+        self.store.mutate(scene, cut, apply)
+        return self.cut(scene, cut)
+
+    # 전체 기록 ---------------------------------------------------------------
+    def log(self, *, day: str | None = None, scene: str | None = None, status: str | None = None, query: str = "") -> dict[str, Any]:
+        rows = []
+        for record in self.store.all_cuts():
+            if scene and record["scene"] != scene:
+                continue
+            for take in record["takes"]:
+                state = "picked" if record.get("picked") == take["id"] else take["status"]
+                rows.append(
+                    {
+                        "scene": record["scene"],
+                        "cut": record["label"],
+                        "take": take["id"],
+                        "created_at": take["created_at"],
+                        "mode": take.get("mode"),
+                        "model": take.get("model"),
+                        "resolution": take.get("resolution"),
+                        "seconds": take.get("seconds"),
+                        "credits_charged": take.get("credits_charged"),
+                        "credits_estimated": take.get("credits_estimated"),
+                        "status": state,
+                        "prompt_head": " ".join(take["prompt_en"].split())[:140],
+                        "prompt_en": take["prompt_en"],
+                    }
+                )
+        if day:
+            rows = [r for r in rows if r["created_at"][:10] == day]
+        if status:
+            rows = [r for r in rows if r["status"] == status]
+        if query.strip():
+            needle = query.strip().lower()
+            rows = [r for r in rows if needle in r["prompt_en"].lower()]
+        # 같은 초에 만든 테이크도 나중 것이 위로 오게 한다.
+        rows.sort(key=lambda r: (r["created_at"], r["scene"], r["cut"], int(r["take"][1:] or 0)), reverse=True)
+        charged = sum(int(r["credits_charged"] or 0) for r in rows if r["status"] not in RUNNING)
+        pending = sum(int(r["credits_estimated"] or 0) for r in rows if r["status"] in RUNNING)
+        picked = sum(1 for r in rows if r["status"] == "picked")
+        for row in rows:
+            row.pop("prompt_en")
+        return {
+            "rows": rows,
+            "summary": {
+                "count": len(rows),
+                "by_mode": {m: sum(1 for r in rows if r["mode"] == m) for m in ("v2v", "i2v")},
+                "credits_charged": charged,
+                "credits_pending": pending,
+                "picked": picked,
+                "failed": sum(1 for r in rows if r["status"] == "failed"),
+                "credits_per_pick": round(charged / picked) if picked else None,
+            },
+        }
+
+    def header(self) -> dict[str, Any]:
+        running = [a for a in self._activities.values() if a["status"] == "running"]
+        today = datetime.now().astimezone().date().isoformat()
+        return {
+            "prep_running": sum(1 for a in running if a["kind"] == "prep"),
+            "generating": sum(1 for a in running if a["kind"] == "generate"),
+            "drafting": sum(1 for a in running if a["kind"] == "draft"),
+            "credits_today": self._spent_today(),
+            "today": today,
+            "project_name": self.settings.get("morphic_project_name"),
+            "project_set": bool(self.settings.get("morphic_project_id")),
+            "pending_project": self.settings.get("pending_project"),
+            "demo": bool(self.morphic.status().get("demo")),
+        }
+
+    # 환경설정 ----------------------------------------------------------------
+    def detect_clis(self, refresh: bool = False) -> dict[str, Any]:
+        if refresh or self._cli_cache is None:
+            self._cli_cache = (time.time(), clis.detect_all())
+        checked, found = self._cli_cache
+        current = self.settings.get("cli")
+        for item in found:
+            cli = item["id"]
+            item["selected"] = cli == current
+            item["efforts"] = EFFORTS[cli]
+            item["model"] = self.settings.model(cli)
+            item["effort"] = self.settings.effort(cli)
+            item["test"] = self._cli_tests.get(cli)
+            item["command"] = clis.preview_command(cli, item["model"], item["effort"])
+        return {"checked_at": datetime.fromtimestamp(checked).astimezone().isoformat(timespec="seconds"), "clis": found}
+
+    async def test_cli(self, cli: str) -> dict[str, Any]:
+        if cli not in clis.NAMES:
+            raise ServiceError(f"알 수 없는 CLI입니다: {cli}")
+        result = await asyncio.to_thread(clis.test, cli, self.settings.model(cli), "low" if EFFORTS[cli] else "")
+        result["at"] = now_iso()
+        self._cli_tests[cli] = result
+        return result
+
+    def skills(self) -> list[dict[str, Any]]:
+        root = paths.skills_dir()
+        found = []
+        if root.is_dir():
+            for folder in sorted(root.iterdir()):
+                file = folder / "SKILL.md"
+                if not file.is_file():
+                    continue
+                description = ""
+                for line in file.read_text(encoding="utf-8", errors="replace").splitlines()[:12]:
+                    if line.startswith("description:"):
+                        description = line.split(":", 1)[1].strip()
+                        break
+                uses = [mode for mode, name in self.settings.get("skills").items() if name == folder.name]
+                found.append(
+                    {
+                        "name": folder.name,
+                        "path": str(folder),
+                        "description": description[:300],
+                        "modified": datetime.fromtimestamp(file.stat().st_mtime).astimezone().isoformat(timespec="seconds"),
+                        "default_for": uses,
+                    }
+                )
+        return found
+
+    def skill(self, name: str) -> dict[str, Any]:
+        folder = paths.skills_dir() / paths.safe_name(name)
+        file = folder / "SKILL.md"
+        if not file.is_file():
+            raise ServiceError(f"없는 스킬입니다: {name}", 404)
+        references = sorted(str(p) for p in (folder / "references").glob("*") if p.is_file()) if (folder / "references").is_dir() else []
+        return {"name": name, "path": str(folder), "skill_md": file.read_text(encoding="utf-8", errors="replace"), "references": references}
+
+    async def connections(self) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        mk_url = self.settings.get("mk_url")
+        entry: dict[str, Any] = {"url": mk_url, "ok": False, "message": "주소를 입력해 주세요"}
+        if mk_url:
+            client = mk.MkClient(mk_url, transport=self._mk_transport, timeout=6.0)
+            try:
+                health = await client.health()
+                entry.update({"ok": health.get("status") == "ok", "message": "연결됨" if health.get("status") == "ok" else str(health)})
+            except mk.MkError as error:
+                entry["message"] = str(error)
+            finally:
+                await client.aclose()
+        result["master_keyframe"] = entry
+
+        d3d_url = self.settings.get("d3d_url")
+        entry = {"url": d3d_url, "ok": False, "message": "주소를 입력해 주세요"}
+        if d3d_url:
+            client2 = d3d.D3dClient(d3d_url, transport=self._d3d_transport, timeout=6.0)
+            try:
+                status = await client2.status()
+                engines = {
+                    "upscale": bool((status.get("upscale") or {}).get("realesrgan")),
+                    "denoise": bool((status.get("cleanup") or {}).get("available")),
+                    "blockout": bool((status.get("clay") or {}).get("available")),
+                }
+                missing = [d3d.OPERATIONS[k]["label"] for k, ok in engines.items() if not ok]
+                entry.update(
+                    {
+                        "ok": True,
+                        "engines": engines,
+                        "queue": status.get("queue"),
+                        "message": "연결됨" + (f" · 쓸 수 없는 기능: {', '.join(missing)}" if missing else ""),
+                    }
+                )
+            except d3d.D3dError as error:
+                entry["message"] = str(error)
+            finally:
+                await client2.aclose()
+        result["depth_your_3d"] = entry
+
+        result["morphic"] = self.morphic.status()
+        work_dir = self.settings.work_dir()
+        try:
+            work_dir.mkdir(parents=True, exist_ok=True)
+            probe = work_dir / ".write-test"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink()
+            result["work_dir"] = {"path": str(work_dir), "ok": True, "message": "쓰기 가능"}
+        except OSError as error:
+            result["work_dir"] = {"path": str(work_dir), "ok": False, "message": f"쓸 수 없습니다: {error}"}
+        return result
+
+    async def morphic_projects(self, query: str = "") -> list[dict[str, Any]]:
+        try:
+            projects = await self.morphic.list_projects(query)
+        except morphic.NeedsLogin as error:
+            raise ServiceError(str(error), 401) from error
+        except morphic.MorphicError as error:
+            raise ServiceError(str(error), 502) from error
+        current = self.settings.get("morphic_project_id")
+        for project in projects:
+            project["selected"] = project["id"] == current
+        return projects
+
+    def update_settings(self, changes: dict[str, Any], *, from_agent: bool = False) -> dict[str, Any]:
+        from .settings import SettingsError
+
+        try:
+            return self.settings.update(changes, from_agent=from_agent)
+        except (SettingsError, ValueError) as error:
+            raise ServiceError(str(error)) from error

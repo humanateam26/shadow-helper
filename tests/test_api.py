@@ -1,0 +1,69 @@
+"""로컬 서버: 이 PC에서 온 요청만 받는지, 화면과 에이전트 어댑터가 쓰는 경로가 살아 있는지."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+from fastapi.testclient import TestClient
+
+from shadow_helper import mcp_server
+from shadow_helper.api import create_app
+
+
+@pytest.fixture
+def client(service):
+    with TestClient(create_app(service)) as test_client:
+        yield test_client
+
+
+def test_only_this_pc_can_call(client):
+    assert client.get("/api/header").status_code == 200
+    # 같은 망의 다른 PC나 DNS 리바인딩으로 들어온 요청은 Host가 다르다.
+    assert client.get("/api/header", headers={"host": "192.168.0.7:8765"}).status_code == 403
+    assert client.get("/api/header", headers={"host": "evil.example"}).status_code == 403
+
+
+def test_other_sites_cannot_spend_credits_through_the_browser(client):
+    blocked = client.post("/api/cuts/S17/3/generate", json={"confirmed_credits": 1}, headers={"origin": "https://evil.example"})
+    assert blocked.status_code == 403
+    same = client.post("/api/cuts/S17/3/generate", json={"confirmed_credits": 1}, headers={"origin": "http://testserver"})
+    assert same.status_code == 409 and "Morphic 프로젝트" in same.json()["detail"]
+
+
+def test_screen_and_files(client):
+    page = client.get("/")
+    assert page.status_code == 200 and "SHADOW Helper" in page.text
+    assert client.get("/static/app.js").status_code == 200
+    cut = client.post("/api/cuts/S17/3/materials").json()
+    anchor = next(i for i in cut["inputs"] if i["kind"] == "anchor")
+    assert client.get(anchor["url"]).headers["content-type"] == "image/png"
+    assert client.get("/files/S17/3/..%2F..%2Fsettings.json").status_code in (400, 404)
+
+
+def test_uploading_a_worker_file(client):
+    wrong = client.post("/api/cuts/S17/4/files", data={"kind": "previz"}, files={"file": ("shot.png", b"x", "image/png")})
+    assert wrong.status_code == 400 and "영상 파일" in wrong.json()["detail"]
+    from shadow_helper import fakes
+
+    added = client.post("/api/cuts/S17/4/files", data={"kind": "previz", "shot": "A"}, files={"file": ("previz.mp4", fakes.clip(), "video/mp4")})
+    item = added.json()["inputs"][0]
+    assert item["kind"] == "previz" and item["shot"] == "A" and item["meta"]["duration"] == 4.0
+
+
+def test_brief_gives_an_agent_what_the_cli_gets(client):
+    client.post("/api/cuts/S17/1/materials")
+    brief = client.get("/api/cuts/S17/1/brief").json()
+    assert brief["skill"] == "seedance25-i2v" and brief["skill_file"].endswith("SKILL.md")
+    assert "@image3 = 앵커샷 A" in brief["request"]
+    assert len(brief["reference_files"]) >= 2
+
+
+def test_agent_view_is_compact(client):
+    cut = client.post("/api/cuts/S17/3/materials").json()
+    view = mcp_server._cut_view(cut)
+    # 블록아웃이 아직 없으므로 i2v 순서: 캐릭터 시트 → 앵커샷
+    assert view["reference_order"] == ["@image1=캐릭터 시트 MINA", "@image2=캐릭터 시트 JIHO", "@image3=앵커샷 A (QC 승인본)"]
+    assert view["inputs"][0]["file"] == "inputs/anchor_in1.png"
+    assert "conti" not in view and len(json.dumps(view, ensure_ascii=False)) < 1600
+    assert "conti" in mcp_server._cut_view(cut, prompts=True)

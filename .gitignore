@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+dist/
+build/
+*.egg-info/
+
+# 이 PC에만 두는 것: 설정, 로그인 토큰, 작업 기록과 결과물
+.shadow-helper/
+work/
+*.local.json
+.env
+
+.claude/settings.local.json

@@ -1,0 +1,217 @@
+"""프롬프트 초안: 레퍼런스 순서, CLI에 넘길 지시문, 결과 해석, 버전 비교."""
+
+from __future__ import annotations
+
+import difflib
+import re
+from pathlib import Path
+from typing import Any
+
+ANCHOR_KINDS = ("anchor", "anchor_upscaled", "anchor_clean")
+IMAGE_KINDS = ANCHOR_KINDS + ("sheet", "background")
+VIDEO_KINDS = ("blockout", "previz")
+
+KIND_LABEL = {
+    "anchor": "앵커샷 원본",
+    "anchor_upscaled": "앵커샷 업스케일",
+    "anchor_clean": "앵커샷 노이즈 제거",
+    "previz": "프리비즈 영상",
+    "blockout": "블록아웃",
+    "sheet": "캐릭터 시트",
+    "background": "배경 레퍼런스",
+}
+
+
+def infer_mode(data: dict[str, Any]) -> str:
+    if data.get("mode") in ("i2v", "v2v"):
+        return data["mode"]
+    has_video = any(i["kind"] in VIDEO_KINDS and i.get("use") for i in data["inputs"])
+    return "v2v" if has_video else "i2v"
+
+
+def ordered_refs(data: dict[str, Any], mode: str | None = None) -> list[dict[str, Any]]:
+    """생성에 쓰는 레퍼런스를 업로드 순서대로 돌려준다.
+
+    스킬이 정한 순서를 따른다. Morphic은 종류별로 준 순서대로 @Image1, @Video1 번호를 매긴다.
+      v2v: 앵커(샷 순서) → 캐릭터 시트 → 배경, 영상은 블록아웃
+      i2v: 캐릭터 시트 → 배경 → 앵커(샷 순서)
+    """
+    mode = mode or infer_mode(data)
+    usable = [i for i in data["inputs"] if i.get("use") and i.get("status") == "ready" and i.get("file")]
+    anchors = sorted(
+        (i for i in usable if i["kind"] in ANCHOR_KINDS),
+        key=lambda i: (int(i.get("shot_order") or 0), str(i.get("shot") or ""), i["id"]),
+    )
+    sheets = [i for i in usable if i["kind"] == "sheet"]
+    backgrounds = [i for i in usable if i["kind"] == "background"]
+    images = anchors + sheets + backgrounds if mode == "v2v" else sheets + backgrounds + anchors
+    videos = [i for i in usable if i["kind"] in VIDEO_KINDS] if mode == "v2v" else []
+
+    refs = []
+    for index, item in enumerate(images, start=1):
+        refs.append(_ref(f"@image{index}", item))
+    for index, item in enumerate(videos, start=1):
+        refs.append(_ref(f"@video{index}", item))
+    return refs
+
+
+def _ref(tag: str, item: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "tag": tag,
+        "input_id": item["id"],
+        "kind": item["kind"],
+        "title": item.get("title") or KIND_LABEL.get(item["kind"], item["kind"]),
+        "file": item["file"],
+        "media": "video" if item["kind"] in VIDEO_KINDS else "image",
+    }
+
+
+CONTI_FIELDS = [
+    ("shot_size", "샷 크기"),
+    ("lens", "렌즈"),
+    ("camera_position", "카메라 위치"),
+    ("movement", "카메라 무브"),
+    ("directing_point", "연출 포인트"),
+    ("dof", "심도"),
+    ("primary_focus", "포커스"),
+    ("focus_planes", "포커스 면"),
+    ("focus_transition", "포커스 전환"),
+    ("focus_purpose", "포커스 의도"),
+]
+
+
+def build_request(
+    data: dict[str, Any],
+    *,
+    skill: str,
+    mode: str,
+    seconds: int,
+    refs: list[dict[str, Any]],
+    cut_dir: Path,
+    instruction: str = "",
+    base_prompt: str = "",
+) -> str:
+    lines = [
+        f"너는 지금 `{skill}` 스킬을 실행한다. 현재 작업 폴더의 SKILL.md를 처음부터 끝까지 읽고,",
+        "거기서 읽으라고 한 references/ 문서도 읽은 뒤, 그 지침대로 아래 컷의 프롬프트를 작성하라.",
+        "사용자에게 질문하지 말 것. 빠진 정보는 스킬 지침대로 채우고 '가정' 줄에 적는다.",
+        "",
+        "## 컷",
+        f"- 씬·컷: {data['scene']} {data['label']}" + (f" — {data['title']}" if data.get("title") else ""),
+        f"- 방식: {mode} · 화면비 21:9 · 생성 길이 {seconds}초",
+    ]
+    if data.get("runtime_seconds"):
+        lines.append(f"- 콘티 길이: {data['runtime_seconds']}초")
+
+    materials = data.get("materials") or {}
+    shots = materials.get("shots") or []
+    if shots:
+        lines += ["", "## 콘티 (샷별)"]
+        for shot in shots:
+            parts = [f"{label}: {shot[key]}" for key, label in CONTI_FIELDS if shot.get(key)]
+            head = f"- 샷 {shot.get('label') or shot.get('display_code') or ''}".rstrip()
+            if shot.get("runtime_seconds"):
+                head += f" ({shot['runtime_seconds']}초)"
+            lines.append(head + (": " + " / ".join(parts) if parts else ""))
+            summary = shot.get("summary") or {}
+            for key, label in (("target_summary", "이 컷의 내용"), ("source_summary", "극적 맥락"), ("continuity_before", "앞 상황"), ("continuity_after", "뒤 상황")):
+                if summary.get(key):
+                    lines.append(f"  - {label}: {summary[key]}")
+    characters = materials.get("characters") or []
+    if characters:
+        names = ", ".join(c["character_id"] for c in characters)
+        lines += ["", f"## 등장 캐릭터 (master-keyframe 레퍼런스 기준)", f"- {names}"]
+
+    lines += ["", "## 에셋과 업로드 순서", "아래 번호를 그대로 쓴다. 이미지 파일은 직접 열어 구도·인물 위치·화풍을 확인하라."]
+    if not refs:
+        lines.append("- (등록된 레퍼런스 없음)")
+    for ref in refs:
+        item = next((i for i in data["inputs"] if i["id"] == ref["input_id"]), {})
+        detail = [ref["title"]]
+        if item.get("shot"):
+            detail.append(f"샷 {item['shot']}")
+        if item.get("character_id"):
+            detail.append(f"캐릭터 {item['character_id']}")
+        meta = item.get("meta") or {}
+        if meta.get("width") and meta.get("height"):
+            detail.append(f"{meta['width']}×{meta['height']}")
+        if meta.get("duration"):
+            detail.append(f"{round(float(meta['duration']), 2)}초")
+        if meta.get("cut_times"):
+            detail.append("자동 검출 컷 시점(초): " + ", ".join(str(t) for t in meta["cut_times"]))
+        lines.append(f"- {ref['tag']} = {' · '.join(detail)} — 파일: {cut_dir / ref['file']}")
+    if mode == "v2v" and any(r["kind"] == "blockout" for r in refs):
+        lines.append("- 프리비즈 등급: depth+클레이 합성 (depth-your-3d로 만든 블록아웃). 오디오 없음.")
+
+    if base_prompt.strip():
+        lines += [
+            "",
+            "## 수정 작업",
+            "아래는 이 컷의 이전 프롬프트다. 요청한 부분만 고치고 나머지 문장은 그대로 둔다.",
+            "```text",
+            base_prompt.strip(),
+            "```",
+        ]
+    if instruction.strip():
+        lines += ["", "## 요청" if base_prompt.strip() else "## 추가 지시", instruction.strip()]
+
+    lines += [
+        "",
+        "## 출력",
+        "스킬의 '최종 출력 형식' 그대로 세 부분만 출력한다: `### 설정`, `### Full Prompt (EN)`, `### 요약 프롬프트 (KO)`.",
+        "두 프롬프트는 각각 ```text 코드 블록에 넣는다. 그 밖의 설명·인사말·체크리스트는 쓰지 않는다.",
+    ]
+    return "\n".join(lines)
+
+
+_FENCE = re.compile(r"```[a-zA-Z]*\n(.*?)```", re.S)
+
+
+def _section(text: str, heading: str) -> str:
+    """'### heading'부터 다음 '### '까지."""
+    match = re.search(rf"^#+\s*{heading}.*$", text, re.M)
+    if not match:
+        return ""
+    rest = text[match.end():]
+    nxt = re.search(r"^#{2,}\s+\S", rest, re.M)
+    return rest[: nxt.start()] if nxt else rest
+
+
+def parse_output(text: str) -> dict[str, str]:
+    """CLI 출력에서 설정 메모, 영문 프롬프트, 한글 요약을 꺼낸다."""
+    en_section = _section(text, r"Full Prompt")
+    ko_section = _section(text, r"요약 프롬프트")
+    note = _section(text, r"설정").strip()
+
+    def body(section: str) -> str:
+        fenced = _FENCE.search(section)
+        return (fenced.group(1) if fenced else section).strip()
+
+    prompt_en = body(en_section)
+    prompt_ko = body(ko_section)
+    if not prompt_en:
+        # 형식을 지키지 않은 출력: 코드 블록이 있으면 첫 블록, 없으면 전체를 영문 프롬프트로 본다.
+        blocks = _FENCE.findall(text)
+        prompt_en = blocks[0].strip() if blocks else text.strip()
+        if len(blocks) > 1 and not prompt_ko:
+            prompt_ko = blocks[1].strip()
+    return {"prompt_en": prompt_en, "prompt_ko": prompt_ko, "note": note}
+
+
+_SENTENCE = re.compile(r"(?<=[.!?。])\s+|\n+")
+
+
+def _sentences(text: str) -> list[str]:
+    return [part.strip() for part in _SENTENCE.split(text or "") if part and part.strip()]
+
+
+def diff(old: str, new: str, limit: int = 40) -> list[dict[str, str]]:
+    """문장 단위로 빠진 것(-)과 들어온 것(+)을 돌려준다."""
+    a, b = _sentences(old), _sentences(new)
+    changes: list[dict[str, str]] = []
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if op in ("delete", "replace"):
+            changes += [{"op": "-", "text": s} for s in a[i1:i2]]
+        if op in ("insert", "replace"):
+            changes += [{"op": "+", "text": s} for s in b[j1:j2]]
+    return changes[:limit]
