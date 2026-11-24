@@ -67,3 +67,22 @@ def test_agent_view_is_compact(client):
     assert view["inputs"][0]["file"] == "inputs/anchor_in1.png"
     assert "conti" not in view and len(json.dumps(view, ensure_ascii=False)) < 1600
     assert "conti" in mcp_server._cut_view(cut, prompts=True)
+
+
+def test_windows_connection_reset_noise_is_quiet():
+    """브라우저가 연결을 먼저 끊을 때 Windows asyncio가 남기는 ConnectionResetError(10054) 잡음만 넘기고, 다른 오류는 그대로 남긴다."""
+    import asyncio
+
+    from shadow_helper.api import quiet_connection_resets
+
+    loop = asyncio.new_event_loop()
+    seen: list[dict] = []
+    loop.set_exception_handler(lambda _loop, context: seen.append(context))
+    quiet_connection_resets(loop)
+    handler = loop.get_exception_handler()
+    handler(loop, {"message": "Exception in callback", "exception": ConnectionResetError(10054, "reset"), "handle": "<Handle _ProactorBasePipeTransport._call_connection_lost(None)>"})
+    assert seen == []
+    handler(loop, {"message": "Exception in callback", "exception": ValueError("real problem"), "handle": "<Handle something_else()>"})
+    handler(loop, {"message": "Task exception", "exception": ConnectionResetError(10054, "reset"), "handle": "<Handle other()>"})
+    assert [type(c["exception"]).__name__ for c in seen] == ["ValueError", "ConnectionResetError"]
+    loop.close()

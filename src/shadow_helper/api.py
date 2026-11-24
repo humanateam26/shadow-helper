@@ -100,9 +100,28 @@ class PathBody(BaseModel):
     character_id: str | None = None
 
 
+def quiet_connection_resets(loop: asyncio.AbstractEventLoop) -> None:
+    """Windows에서 브라우저가 연결을 먼저 끊으면(탭 닫기, 새로고침) asyncio가 ConnectionResetError(10054)를
+    "Exception in callback _ProactorBasePipeTransport._call_connection_lost" 로그로 남긴다. 앱 동작과 관계없는
+    잡음이라 그 경우만 조용히 넘기고, 나머지 오류는 원래대로 남긴다."""
+    default = loop.get_exception_handler()
+
+    def handler(current: asyncio.AbstractEventLoop, context: dict) -> None:
+        error = context.get("exception")
+        if isinstance(error, ConnectionResetError) and "_call_connection_lost" in str(context.get("handle") or context.get("message") or ""):
+            return
+        if default is not None:
+            default(current, context)
+        else:
+            current.default_exception_handler(context)
+
+    loop.set_exception_handler(handler)
+
+
 def create_app(service: Service) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_: FastAPI):
+        quiet_connection_resets(asyncio.get_running_loop())
         await service.resume_pending()
         yield
 
