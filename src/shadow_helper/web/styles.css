@@ -100,6 +100,10 @@ input[type="checkbox"], input[type="radio"] { width: 18px; height: 18px; accent-
 .note { padding: 10px 12px; border-radius: 8px; background: var(--raised); color: var(--muted); font-size: 13px; }
 .note.fail { background: var(--fail-bg); color: var(--fail-text); }
 .note.run { background: var(--blue-bg); color: var(--blue-text); }
+/* 작업자가 넣은 수정 요청: 프롬프트 본문과 한눈에 구분되게 강조색으로 */
+.request { display: flex; gap: 10px; align-items: baseline; padding: 8px 12px; border-left: 3px solid var(--accent); border-radius: 0 8px 8px 0;
+  background: rgba(240, 178, 74, 0.12); color: #f7dcaa; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
+.request .tag { flex: none; padding: 1px 8px; border-radius: 999px; background: var(--accent); color: var(--accent-text); font-size: 12px; font-weight: 700; }
 .empty { padding: 28px; border: 1px dashed var(--line); border-radius: 10px; color: var(--muted); text-align: center; }
 .kv { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px 16px; }
 .kv dt { font-size: 11px; color: var(--dim); }

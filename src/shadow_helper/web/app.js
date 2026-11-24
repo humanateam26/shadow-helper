@@ -607,7 +607,7 @@ function renderCut() {
       <div class="row"><h3>프롬프트 초안</h3>
         <div class="versions" role="group" aria-label="초안 버전">${c.drafts.map((d) => `<button class="btn sm" data-act="version" data-v="${d.version}" aria-pressed="${d.version === draft.version}">v${d.version}</button>`).join('')}</div>
         <span class="dim">${esc(by)} · ${fmtTime(draft.created_at)} · ${draft.seconds}초${draft.seconds_by === 'cli' && draft.seconds_start !== draft.seconds ? ` (내용에 맞게 CLI가 정함 · 출발 ${draft.seconds_start}초)` : ''}${draft.version !== latest.version ? ' · 최신 버전이 아닙니다' : ''}</span></div>
-      ${draft.instruction ? `<p class="small"><span class="label">요청</span> ${esc(draft.instruction)}</p>` : ''}
+      ${draft.instruction ? `<p class="request"><span class="tag">요청</span><span>${esc(draft.instruction)}</span></p>` : ''}
       ${draft.conversation_note ? `<p class="small dim">${esc(draft.conversation_note)}</p>` : ''}
       ${draft.diff?.length ? diffBlock(`draft-${draft.version}`, `v${draft.version - 1}에서 바뀐 부분`, draft.diff) : ''}
       ${body}</div>`;
@@ -694,7 +694,7 @@ function renderCut() {
           <div class="stack tight"><h3>영문 프롬프트</h3><p class="prompt">${esc(t.prompt_en)}</p></div>
           <div class="stack">
             <div class="stack tight"><h3>한글 요약</h3><p class="prompt ko">${esc(t.prompt_ko || '(없음)')}</p></div>
-            ${t.instruction ? `<div class="stack tight"><h3>수정 요청</h3><p class="small">${esc(t.instruction)}</p></div>` : ''}
+            ${t.instruction ? `<p class="request"><span class="tag">수정 요청</span><span>${esc(t.instruction)}</span></p>` : ''}
             ${t.diff?.length ? diffBlock(`take-${t.id}`, '앞 테이크에서 바뀐 부분', t.diff) : ''}
             <div class="stack tight"><h3>레퍼런스 연결</h3><ul class="refs">${t.refs.map((r) => `<li><span class="t">${esc(r.tag)}</span><span>${esc(r.title)}</span></li>`).join('')}</ul></div>
           </div>
