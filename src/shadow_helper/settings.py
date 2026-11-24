@@ -16,7 +16,8 @@ CLIS = ("claude", "codex", "gemini")
 # CLI별로 받는 effort 값. gemini에는 effort 옵션이 없다.
 EFFORTS = {
     "claude": ["low", "medium", "high", "max"],
-    "codex": ["low", "medium", "high"],
+    # Codex 모델은 xhigh·max·ultra까지 받기도 하지만(모델마다 다름) 모든 목록 모델이 받는 xhigh까지만 연다.
+    "codex": ["low", "medium", "high", "xhigh"],
     "gemini": [],
 }
 

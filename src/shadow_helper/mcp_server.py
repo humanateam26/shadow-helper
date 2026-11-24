@@ -393,12 +393,26 @@ async def save_draft(scene: str, cut: int, prompt_en: str, prompt_ko: str = "", 
 
 @mcp.tool(structured_output=False)
 async def draft_with_cli(
-    scene: str, cut: int, instruction: str = "", base_version: int | None = None, base_take: str = "", seconds: int | None = None, new_conversation: bool = False
+    scene: str,
+    cut: int,
+    instruction: str = "",
+    base_version: int | None = None,
+    base_take: str = "",
+    seconds: int | None = None,
+    new_conversation: bool = False,
+    model: str | None = None,
+    effort: str | None = None,
 ) -> str:
     """작업자 PC에 설치된 CLI(환경설정에서 고른 것)로 스킬을 실행해 초안을 만든다. instruction을 주면 최신 초안(또는 base_version/base_take)을 고친다.
     CLI는 씬마다 대화 하나를 이어 간다(첫 초안에서 스킬과 자료를 읽고, 다음 컷부터는 바로 쓴다). new_conversation=True면 새 대화로 시작한다.
+    model/effort를 주면 이번 초안만 그 값으로 실행한다(settings의 model_options·effort_options 참고, 빈 문자열은 CLI 기본값).
+    모델이 씬 대화의 모델과 다르면 새 대화가 된다.
     몇 분 걸린다. wait로 기다린 뒤 latest_draft를 확인한다."""
     body = {"instruction": instruction, "base_version": base_version, "base_take": base_take or None, "seconds": seconds, "new_conversation": new_conversation}
+    if model is not None:
+        body["model"] = model
+    if effort is not None:
+        body["effort"] = effort
     data = await _call("POST", _path(scene, cut, "/drafts/run"), body=body)
     return _out({"started": data["activity"]["title"], "with": data["activity"]["stage"], "next": "wait"})
 
@@ -476,7 +490,7 @@ async def get_log(day: str = "", scene: str = "", status: str = "", query: str =
 
 @mcp.tool(structured_output=False)
 async def settings(changes: dict | None = None) -> str:
-    """환경설정을 본다. changes를 주면 바꾼다. 키: cli(claude|codex|gemini), models{cli:모델}, efforts{cli:low|medium|high|max}, skills{i2v,v2v},
+    """환경설정을 본다. changes를 주면 바꾼다. 키: cli(claude|codex|gemini), models{cli:모델}, efforts{cli:effort_options 중 하나}, skills{i2v,v2v},
     default_resolution, daily_credit_limit, mk_url, d3d_url, work_dir, morphic_project_id+morphic_project_name.
     Morphic 프로젝트 변경은 바로 반영되지 않고, 작업자가 앱에서 확정해야 한다."""
     if changes:
@@ -486,6 +500,8 @@ async def settings(changes: dict | None = None) -> str:
     clis = await _call("GET", "/api/clis")
     data["installed_clis"] = {c["id"]: (c["version"] or "설치됨") if c["installed"] else "없음" for c in clis["clis"]}
     data["effort_options"] = {c["id"]: c["efforts"] for c in clis["clis"]}
+    # 고르기 쉬운 모델 이름. 이 목록 밖의 이름도 넣을 수 있다.
+    data["model_options"] = {c["id"]: [m["value"] for m in c.get("models", [])] for c in clis["clis"]}
     return _out(data)
 
 

@@ -62,13 +62,24 @@ let composing = false; // 한글 조합 중
 document.addEventListener('compositionstart', () => { composing = true; });
 document.addEventListener('compositionend', () => { composing = false; });
 
+// 선택 상자의 목록이 열려 있을 수 있는지. 누르거나 키로 열면 표시하고, 값을 고르거나 포커스가 빠지면 지운다.
+// 포커스만 있고 닫혀 있는 선택 상자는 다시 그려도 된다(그린 뒤 같은 상자에 포커스를 돌려준다).
+// 그래서 고른 직후 화면이 바로 바뀌고, 닫힌 상자에서 화살표 키로 값을 넘겨도 포커스가 유지된다.
+const selectMayBeOpen = (el) => el?.tagName === 'SELECT' && el.dataset.open === '1';
+document.addEventListener('mousedown', (event) => { if (event.target.tagName === 'SELECT') event.target.dataset.open = '1'; }, true);
+document.addEventListener('keydown', (event) => {
+  const el = event.target;
+  if (el.tagName === 'SELECT' && (event.key === ' ' || event.key === 'F4' || (event.altKey && event.key === 'ArrowDown'))) el.dataset.open = '1';
+}, true);
+for (const type of ['change', 'blur']) document.addEventListener(type, (event) => { if (event.target.tagName === 'SELECT') delete event.target.dataset.open; }, true);
+
 function put(id, html) {
   const el = document.getElementById(id);
   if (!el || state.cache[id] === html) return;
   const active = document.activeElement;
   const inside = active && el.contains(active);
-  // 한글을 조합하는 중이거나 선택 상자가 열려 있으면 건드리지 않는다. 다음 갱신 때 그린다.
-  if (inside && (composing || active.tagName === 'SELECT')) return;
+  // 한글을 조합하는 중이거나 선택 상자가 열려 있을 수 있으면 건드리지 않는다. 다음 갱신 때 그린다.
+  if (inside && (composing || selectMayBeOpen(active))) return;
   const keep = inside && active.id ? { id: active.id, start: active.selectionStart, end: active.selectionEnd, scroll: active.scrollTop } : null;
   el.innerHTML = html;
   state.cache[id] = html;
@@ -613,16 +624,34 @@ function renderCut() {
       ${body}</div>`;
   }
   const base = ui.baseTake ? `<p class="note row">${ui.baseTake}의 프롬프트를 바탕으로 고칩니다.<button class="btn sm" data-act="base-clear">취소</button></p>` : '';
+  // 이번 초안에 쓸 모델·effort. 고르지 않으면(undefined) 환경설정 값, '__cli__'은 CLI 기본값(빈 문자열)으로 보낸다.
+  const defModel = state.settings.models[cli] || '';
+  const defEffort = state.settings.efforts[cli] || '';
+  const pickModel = ui.cliModel?.[cli];
+  const pickEffort = ui.cliEffort?.[cli];
+  const runModel = pickModel === undefined ? defModel : pickModel;
+  const pickValue = (v) => (v === undefined ? '' : v === '' ? '__cli__' : v);
+  const runSelect = (id, kind, picked, def, values) => `<select id="${id}" data-change="${kind}" class="w-m"${drafting ? ' disabled' : ''}>
+      <option value=""${picked === '' ? ' selected' : ''}>기본값 · ${esc(def || 'CLI 기본값')}</option>
+      ${def ? `<option value="__cli__"${picked === '__cli__' ? ' selected' : ''}>CLI 기본값</option>` : ''}
+      ${values.map((v) => `<option value="${esc(v.value)}"${picked === v.value ? ' selected' : ''}>${esc(v.label)}</option>`).join('')}</select>`;
+  const modelPick = runSelect('run-model', 'run-model', pickValue(pickModel), defModel, cliInfo.models || []);
+  const effortPick = cliInfo.efforts?.length
+    ? runSelect('run-effort', 'run-effort', pickValue(pickEffort), defEffort, cliInfo.efforts.map((e) => ({ value: e, label: e })))
+    : '<span class="dim">없음</span>';
   // 씬 대화: 첫 초안에서 스킬과 자료를 읽고, 다음 초안부터는 같은 대화를 이어 가서 빠르다.
   const conv = c.conversation || {};
   let convLine = '';
   if (conv.resumable) {
-    const status = conv.active
+    const otherModel = conv.active && runModel !== (conv.model || '');
+    const status = otherModel
+      ? `고른 모델(${runModel || 'CLI 기본값'})이 씬 대화의 모델(${conv.model || 'CLI 기본값'})과 달라 다음 초안은 새 대화로 시작합니다(스킬과 자료를 처음부터 읽어 몇 분 걸립니다).`
+      : conv.active
       ? `씬 대화를 이어 갑니다 · 이 대화의 초안 ${conv.drafts}개 (${(conv.cuts || []).join(', ')}). 스킬과 자료를 다시 읽지 않아 더 빠릅니다.`
       : conv.next_new_reason
         ? `${conv.next_new_reason} — 다음 초안은 새 대화로 시작합니다(스킬과 자료를 처음부터 읽어 몇 분 걸립니다).`
         : '이 씬의 첫 초안은 새 대화로 시작합니다(스킬과 자료를 처음부터 읽어 몇 분 걸립니다).';
-    convLine = `<div class="row small dim"><span>${esc(status)}</span>${conv.active
+    convLine = `<div class="row small dim"><span>${esc(status)}</span>${conv.active && !otherModel
       ? `<label class="row" style="gap:6px"><input type="checkbox" data-change="newconv"${ui.newConversation ? ' checked' : ''}${drafting ? ' disabled' : ''}>새 대화로 시작</label>`
       : ''}</div>`;
   }
@@ -631,8 +660,8 @@ function renderCut() {
     <div class="split">
       <div class="sub"><dl class="kv" style="grid-template-columns:1fr 1fr">
         <div><dt>스킬</dt><dd>${esc(c.skill)}</dd></div><div><dt>실행 CLI</dt><dd>${esc(CLI_NAME[cli])}${cliInfo.installed || state.clis.pending ? '' : ' (없음)'}</dd></div>
-        <div><dt>모델</dt><dd>${esc(state.settings.models[cli] || 'CLI 기본값')}</dd></div><div><dt>effort</dt><dd>${esc(state.settings.efforts[cli] || '—')}</dd></div></dl>
-        <a href="#/settings">환경설정에서 바꾸기</a></div>
+        <div><dt><label for="run-model">모델</label></dt><dd>${modelPick}</dd></div><div><dt><label for="run-effort">effort</label></dt><dd>${effortPick}</dd></div></dl>
+        <span class="small dim">여기서 고른 값은 이 컷에서 만드는 초안에만 씁니다. <a href="#/settings">기본값은 환경설정에서</a></span></div>
       <div class="stack">
         <div class="field"><label for="instruction">${hasDrafts ? '수정 요청' : '추가 지시 (선택)'}</label>
           <textarea id="instruction" rows="3" data-input="instruction" placeholder="${hasDrafts ? '예: 손 동작을 박자에 맞춰 더 빠르게. 돌아보기 전에 반 박자 멈춤.' : '예: 대사는 없음. 마지막 1초는 표정만.'}">${esc(ui.instruction)}</textarea></div>
@@ -941,14 +970,26 @@ function renderSettings() {
   // CLI ------------------------------------------------------------------------
   const cards = state.clis.clis.map((c) => {
     const test = c.test ? `<p class="note${c.test.ok ? '' : ' fail'} small">${esc(c.test.message)}</p>` : '';
+    // 저장된 모델이 목록에 없거나 작업자가 "직접 입력…"을 고르면 입력칸을 함께 보인다.
+    const models = c.models || [];
+    const listed = models.some((m) => m.value === c.model);
+    const custom = !!(ui.customModel?.[c.id] || (c.model && !listed));
+    const modelField = `<div class="field"><label for="model-${c.id}">모델</label>
+      <div class="row" style="gap:6px"><select id="model-${c.id}" data-change="model-pick" data-cli="${c.id}" class="w-m">
+        <option value=""${!custom && !c.model ? ' selected' : ''}>CLI 기본값</option>
+        ${models.map((m) => `<option value="${esc(m.value)}"${!custom && c.model === m.value ? ' selected' : ''}>${esc(m.label)}</option>`).join('')}
+        <option value="__custom__"${custom ? ' selected' : ''}>직접 입력…</option></select>
+      ${custom ? `<input type="text" id="model-custom-${c.id}" aria-label="${esc(c.name)} 모델 이름" data-change="model" data-cli="${c.id}" value="${listed ? '' : esc(c.model)}" placeholder="CLI에 넘길 모델 이름" style="flex:1 1 160px">` : ''}</div></div>`;
     const efforts = c.efforts.length
-      ? `<div class="row" role="group" aria-label="${esc(c.name)} effort" style="gap:6px"><span class="label">effort</span>${c.efforts.map((e) => `<button class="btn sm" data-act="effort" data-cli="${c.id}" data-v="${e}" aria-pressed="${c.effort === e}">${e}</button>`).join('')}</div>`
+      ? `<div class="field"><label for="effort-${c.id}">effort</label><select id="effort-${c.id}" data-change="effort" data-cli="${c.id}" class="w-m">
+          <option value=""${c.effort ? '' : ' selected'}>CLI 기본값</option>
+          ${c.efforts.map((e) => `<option value="${e}"${c.effort === e ? ' selected' : ''}>${e}</option>`).join('')}</select></div>`
       : '<p class="dim">이 CLI는 effort 설정이 없습니다.</p>';
     return `<div class="option${c.selected ? ' on' : ''}">
       <label class="pick"><input type="radio" name="cli" value="${c.id}" data-change="cli"${c.selected ? ' checked' : ''}${c.installed ? '' : ' disabled'}>${esc(c.name)}</label>
       <p class="row small"><span class="dot ${c.installed ? 'ok' : 'bad'}"></span>${c.installed ? `설치됨 · ${esc(c.version || '버전 확인 안 됨')}` : '설치되어 있지 않음'}</p>
       ${c.installed ? `<p class="dim mono" style="overflow-wrap:anywhere">${esc(c.path)}</p>` : `<p class="dim">설치: <span class="mono">${esc(c.install_hint)}</span></p>`}
-      <div class="field"><label for="model-${c.id}">모델 (비우면 CLI 기본값)</label><input type="text" id="model-${c.id}" data-change="model" data-cli="${c.id}" value="${esc(c.model)}" placeholder="${c.id === 'claude' ? '예: opus, sonnet' : 'CLI의 -m 옵션에 넣는 모델 이름'}"></div>
+      ${modelField}
       ${efforts}
       <p class="cmd">${esc(c.command)}</p>
       <div class="row"><button class="btn sm" data-act="cli-test" data-cli="${c.id}"${c.installed && ui.testing !== c.id ? '' : ' disabled'}>${ui.testing === c.id ? '확인 중…' : '로그인까지 확인'}</button></div>
@@ -1110,7 +1151,6 @@ const actions = {
     const project = ui.projects.find((p) => p.id === ui.chosen);
     if (project && await saveSetting({ morphic_project_id: project.id, morphic_project_name: project.name }, `프로젝트를 ${project.name}(으)로 정했습니다`)) { ui.projects = null; ui.chosen = ''; renderSettings(); }
   },
-  effort: (el) => saveSetting({ efforts: { [el.dataset.cli]: el.dataset.v } }),
   'cli-refresh': async () => { state.clis = (await run(() => api('GET', '/api/clis?refresh=true'), 'CLI 설치 상태를 다시 확인했습니다')) || state.clis; renderSettings(); },
   'cli-test': async (el) => {
     const ui = state.ui.settings;
@@ -1129,16 +1169,33 @@ async function startDraft(fresh) {
   const c = state.data.cut;
   if (!fresh && !ui.instruction.trim()) { toast('무엇을 고칠지 수정 요청에 적어 주세요.', true); document.getElementById('instruction')?.focus(); return; }
   const base = fresh ? {} : ui.baseTake ? { base_take: ui.baseTake } : { base_version: currentDraft(c, ui)?.version };
-  const data = await run(() => api('POST', cutPath('/drafts/run'), { instruction: ui.instruction, seconds: Number(ui.seconds) || null, fresh, new_conversation: !!ui.newConversation, ...base }));
+  // 이 컷에서 고른 모델·effort만 보낸다. 보내지 않으면 서버가 환경설정 값을 쓴다.
+  const cli = state.settings.cli;
+  const pick = {};
+  if (ui.cliModel?.[cli] !== undefined) pick.model = ui.cliModel[cli];
+  if (ui.cliEffort?.[cli] !== undefined) pick.effort = ui.cliEffort[cli];
+  const data = await run(() => api('POST', cutPath('/drafts/run'), { instruction: ui.instruction, seconds: Number(ui.seconds) || null, fresh, new_conversation: !!ui.newConversation, ...pick, ...base }));
   if (!data) return;
   Object.assign(ui, { instruction: '', baseTake: null, version: null, editing: false, newConversation: false });
   applyCut(data);
+}
+
+// 컷 화면의 모델·effort 선택. 빈 값은 환경설정 값(고르지 않음), '__cli__'은 CLI 기본값(빈 문자열)이다. CLI마다 따로 기억한다.
+function pickRun(key, el) {
+  const ui = cutUi();
+  const bag = (ui[key] ||= {});
+  const cli = state.settings.cli;
+  if (el.value === '') delete bag[cli];
+  else bag[cli] = el.value === '__cli__' ? '' : el.value;
+  renderCut();
 }
 
 const changes = {
   mode: async (el) => applyCut(await run(() => api('PUT', cutPath('/mode'), { mode: el.value }))),
   resolution: (el) => { cutUi().resolution = el.value; ensureEstimate(); },
   newconv: (el) => { cutUi().newConversation = el.checked; },
+  'run-model': (el) => pickRun('cliModel', el),
+  'run-effort': (el) => pickRun('cliEffort', el),
   draftmode: (el) => { const ui = cutUi(); ui.draftMode = el.checked; ui.estKey = null; ensureEstimate(); renderCut(); },
   'scenario-file': async (el) => {
     const file = el.files?.[0];
@@ -1155,6 +1212,19 @@ const changes = {
   },
   cli: (el) => saveSetting({ cli: el.value }, `${CLI_NAME[el.value]}로 프롬프트를 만듭니다`),
   model: (el) => saveSetting({ models: { [el.dataset.cli]: el.value.trim() } }),
+  'model-pick': (el) => {
+    const cli = el.dataset.cli;
+    const custom = (state.ui.settings.customModel ||= {});
+    if (el.value === '__custom__') {
+      custom[cli] = true;
+      renderSettings();
+      document.getElementById(`model-custom-${cli}`)?.focus();
+      return;
+    }
+    custom[cli] = false;
+    saveSetting({ models: { [cli]: el.value } });
+  },
+  effort: (el) => saveSetting({ efforts: { [el.dataset.cli]: el.value } }),
   skill: (el) => saveSetting({ skills: { [el.dataset.mode]: el.value } }),
   'project-choose': (el) => { state.ui.settings.chosen = el.value; renderSettings(); },
   'reel-opt': (el) => { reelUi()[el.dataset.key] = el.checked; renderReel(); },

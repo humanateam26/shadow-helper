@@ -8,9 +8,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from fakes_helpers import RecordingCli
 
 from shadow_helper import clis, prompts
+from shadow_helper.service import ServiceError
 
 
 async def draft(service, cut: int, **options) -> dict:
@@ -87,6 +89,30 @@ async def test_a_long_conversation_or_another_model_starts_fresh(make_service):
     service.update_settings({"models": {"claude": "claude-sonnet-5-5"}})
     detail = await draft(service, 1)
     assert cli.calls[-1]["session"] is None and detail["drafts"][-1]["conversation_note"].startswith("모델 설정이 바뀜")
+
+
+async def test_a_draft_can_use_its_own_model_and_effort(make_service):
+    """컷 화면에서 고른 모델·effort는 그 초안에만 쓰고 환경설정은 그대로 둔다. 다른 모델이면 씬 대화를 새로 연다."""
+    cli = RecordingCli()
+    service = make_service(cli_runner=cli)
+    await service.fetch_materials("S12", 1)
+    await draft(service, 1)
+    assert service.cut("S12", 1)["conversation"]["model"] == ""
+
+    detail = await draft(service, 1, model="opus", effort="max")
+    assert cli.calls[-1]["model"] == "opus" and cli.calls[-1]["effort"] == "max"
+    assert cli.calls[-1]["session"] is None and detail["drafts"][-1]["conversation_note"].startswith("모델 설정이 바뀜")
+    assert (detail["drafts"][-1]["model"], detail["drafts"][-1]["effort"]) == ("opus", "max")
+    assert service.settings.model("claude") == "" and service.settings.effort("claude") == "high", "환경설정은 그대로"
+
+    await draft(service, 1, model="", effort="")
+    assert cli.calls[-1]["model"] == "" and cli.calls[-1]["effort"] == "", "빈 값은 CLI 기본값"
+
+    with pytest.raises(ServiceError):
+        await service.start_draft("S12", 1, effort="xhigh")  # Claude Code는 xhigh를 받지 않는다
+    service.update_settings({"cli": "codex"})
+    await draft(service, 1, effort="xhigh")
+    assert cli.calls[-1]["cli"] == "codex" and cli.calls[-1]["effort"] == "xhigh"
 
 
 async def test_gemini_always_runs_fresh(make_service):

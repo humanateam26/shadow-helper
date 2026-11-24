@@ -161,6 +161,21 @@ def test_cli_commands_pass_only_flags_and_paths():
     assert "--effort" not in gemini and gemini[gemini.index("--approval-mode") + 1] == "plan"
 
 
+def test_model_options_read_codex_cache_and_list_the_others(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    assert clis.model_options("codex") == [], "Codex 목록 파일이 없으면 직접 입력만"
+    (tmp_path / "models_cache.json").write_text(
+        '{"models": [{"slug": "gpt-a", "display_name": "GPT A", "visibility": "list"},'
+        ' {"slug": "hidden", "visibility": "hide"}, {"display_name": "no slug", "visibility": "list"}]}',
+        encoding="utf-8",
+    )
+    assert clis.model_options("codex") == [{"value": "gpt-a", "label": "GPT A"}]
+    (tmp_path / "models_cache.json").write_text("not json", encoding="utf-8")
+    assert clis.model_options("codex") == []
+    assert "opus" in [m["value"] for m in clis.model_options("claude")]
+    assert "flash" in [m["value"] for m in clis.model_options("gemini")]
+
+
 def test_settings_validation(tmp_path):
     settings = Settings(tmp_path / "s.json")
     with pytest.raises(SettingsError):

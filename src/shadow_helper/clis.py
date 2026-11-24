@@ -84,6 +84,56 @@ def detect_all() -> list[dict]:
         return list(pool.map(detect_one, NAMES))
 
 
+# 환경설정의 모델 선택 상자에 보일 목록. 목록에 없는 모델은 화면에서 직접 입력한다.
+# Claude Code: 별칭(opus 등)은 그 계열의 최신 모델을 따라간다. 전체 이름은 2026-11 기준.
+# Gemini CLI: 0.35.3의 gemini-cli-core config/models.js에 있는 별칭과 모델 이름.
+STATIC_MODELS = {
+    "claude": [
+        ("opus", "opus (최신 Opus)"),
+        ("sonnet", "sonnet (최신 Sonnet)"),
+        ("haiku", "haiku (최신 Haiku)"),
+        ("claude-fable-5-2", "Fable 5.2"),
+        ("claude-opus-5-5", "Opus 5.5"),
+        ("claude-sonnet-5-5", "Sonnet 5.5"),
+        ("claude-haiku-5-5", "Haiku 5.5"),
+    ],
+    "gemini": [
+        ("auto", "auto (자동 선택)"),
+        ("pro", "pro"),
+        ("flash", "flash"),
+        ("flash-lite", "flash-lite"),
+        ("gemini-3.1-pro-preview", "Gemini 3.1 Pro (preview)"),
+        ("gemini-3-flash-preview", "Gemini 3 Flash (preview)"),
+        ("gemini-2.5-pro", "Gemini 2.5 Pro"),
+        ("gemini-2.5-flash", "Gemini 2.5 Flash"),
+    ],
+}
+
+
+def _codex_models() -> list[tuple[str, str]]:
+    """Codex가 받아 둔 모델 목록(~/.codex/models_cache.json)에서 Codex 화면에 보이는 모델만 읽는다.
+
+    Codex를 한 번도 실행하지 않았거나 파일 형식이 바뀌었으면 빈 목록(화면에서 직접 입력).
+    """
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    try:
+        data = json.loads((home / "models_cache.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    models = data.get("models") if isinstance(data, dict) else None
+    found = []
+    for item in models if isinstance(models, list) else []:
+        if not isinstance(item, dict) or not item.get("slug") or item.get("visibility") != "list":
+            continue
+        found.append((str(item["slug"]), str(item.get("display_name") or item["slug"])))
+    return found
+
+
+def model_options(cli: str) -> list[dict]:
+    pairs = _codex_models() if cli == "codex" else STATIC_MODELS.get(cli, [])
+    return [{"value": value, "label": label} for value, label in pairs]
+
+
 def build_command(
     cli: str,
     *,

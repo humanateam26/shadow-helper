@@ -1114,6 +1114,8 @@ class Service:
                 {
                     "active": reason is None,
                     "next_new_reason": reason,
+                    # 화면에서 이번 초안만 다른 모델을 고르면 새 대화가 된다는 것을 알리려고 보낸다.
+                    "model": item.get("model") or "",
                     "drafts": item.get("drafts", 0),
                     "cuts": item.get("cuts", []),
                     "started_at": item.get("started_at"),
@@ -1213,11 +1215,15 @@ class Service:
         seconds: int | None = None,
         fresh: bool = False,
         new_conversation: bool = False,
+        model: str | None = None,
+        effort: str | None = None,
     ) -> dict[str, Any]:
         """설정된 CLI로 스킬을 실행해 초안을 만든다. 수정 요청이 있으면 이전 초안을 고친 새 버전을 만든다.
 
         fresh면 이전 초안을 보지 않고 처음부터 다시 쓴다(instruction은 추가 지시로 쓴다).
         씬에 이어 가는 대화가 있으면 그 대화에서 쓰고, new_conversation이면 새 대화로 시작한다.
+        model/effort를 주면 이번 초안만 환경설정 대신 그 값으로 실행한다(None이면 환경설정, 빈 문자열이면 CLI 기본값).
+        모델이 씬 대화를 시작한 모델과 다르면 새 대화로 시작한다.
         """
         record = self.store.load(scene, cut)
         mode = prompts.infer_mode(record)
@@ -1241,7 +1247,11 @@ class Service:
         # 새 대화는 씬 시나리오 전체를 한 번 읽히고, 이어 가는 대화에는 이번 컷 부분만 다시 붙인다.
         request = prompts.build_request(record, scenario=scene_text, scenario_full=True, **common)
         request_cut = prompts.build_request(record, scenario=scene_text, scenario_full=False, **common)
-        model, effort = self.settings.model(cli), self.settings.effort(cli)
+        model = self.settings.model(cli) if model is None else str(model).strip()
+        effort = self.settings.effort(cli) if effort is None else str(effort).strip()
+        if effort and effort not in EFFORTS[cli]:
+            allowed = ", ".join(EFFORTS[cli]) or "없음"
+            raise ServiceError(f"{clis.NAMES[cli]}의 effort는 다음 중 하나여야 합니다: {allowed}")
         # 대화는 씬 폴더 전체를 읽을 수 있게 시작한다. 이어 갈 때는 처음 준 읽기 권한이 그대로 쓰여서, 다음 컷의 파일도 열 수 있어야 한다.
         scene_dir = self.store.root() / paths.safe_name(scene)
         # Codex는 요청문의 경로만으로는 이미지를 열어 보지 않을 수 있어(측정에서 이미지를 연 기록이 없었다) 직접 붙인다.
@@ -2128,6 +2138,7 @@ class Service:
             cli = item["id"]
             item["selected"] = cli == current
             item["efforts"] = EFFORTS[cli]
+            item["models"] = clis.model_options(cli)
             item["model"] = self.settings.model(cli)
             item["effort"] = self.settings.effort(cli)
             item["test"] = self._cli_tests.get(cli)

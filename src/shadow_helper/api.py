@@ -42,6 +42,9 @@ class DraftRunBody(BaseModel):
     seconds: int | None = None
     fresh: bool = False
     new_conversation: bool = False
+    # 이번 초안만 쓸 모델·effort. None이면 환경설정, 빈 문자열이면 CLI 기본값.
+    model: str | None = None
+    effort: str | None = None
 
 
 class ScenarioBody(BaseModel):
