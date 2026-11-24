@@ -38,6 +38,8 @@ DEFAULTS: dict[str, Any] = {
     "daily_credit_limit": 0,  # 0이면 한도 없음
     # 드래프트 1080p 완성의 초당 크레딧. 실제로 한 번 완성하면 청구액에서 배운다(0이면 아직 모름).
     "final_credits_per_second": 0.0,
+    # 생성이 상한보다 비싸 거절될 때 Morphic이 알려 준 실제 가격. 조건(모델|해상도|길이|레퍼런스 영상 길이) → 크레딧
+    "price_quotes": {},
 }
 
 RESOLUTIONS = ("480p", "720p", "1080p")
@@ -139,6 +141,10 @@ class Settings:
                     data[key] = number
                 elif key in ("mk_url", "d3d_url", "morphic_client_id_url"):
                     data[key] = str(value).strip().rstrip("/")
+                elif key == "price_quotes":
+                    if not isinstance(value, dict):
+                        raise SettingsError("price_quotes는 객체여야 합니다.")
+                    data[key].update({str(k): float(v) for k, v in value.items()})
                 elif key == "final_credits_per_second":
                     data[key] = max(0.0, float(value or 0))
                 elif key == "scenario_dir":

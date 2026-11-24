@@ -56,7 +56,7 @@ async def test_a_draft_take_can_be_finished_at_1080p(service):
     assert service.settings.get("final_credits_per_second") == 40
     second = await make_draft_take(service, 2)
     estimate = service.finalize_estimate("S12", 2, second["id"])
-    assert (estimate["exact"], estimate["total"]) == (True, 40 * 6) and estimate["max_credits"] == pricing.credit_cap(240)
+    assert (estimate["exact"], estimate["total"]) == (True, 40 * 6) and estimate["max_credits"] == 240, "상한은 확인한 금액 그대로"
     assert service._spent_today() == 16 * 6 * 2 + 40 * 6, "드래프트 두 번 + 완성 한 번"
 
 
@@ -94,3 +94,56 @@ async def test_a_finish_in_progress_resumes_after_restart(make_service):
     await restarted.wait_idle()
     done = next(t for t in restarted.cut("S12", 1)["takes"] if t["id"] == take["id"])
     assert done["final"]["status"] == "done" and done["file"].endswith("_1080p.mp4")
+
+
+
+async def test_a_refusal_over_the_cap_teaches_the_real_price(service):
+    """실제 완성 가격이 처음 상한(1080p 새 생성 단가)보다 조금 비쌌다(2026-11-24: 15초 1,279 > 1,275). Morphic은 과금 없이
+    거절하며 가격을 알려 준다. 그 가격으로 단가를 배워, 다시 누르면 실제 가격으로 확인받고 완성된다."""
+    from shadow_helper import pricing
+
+    assert pricing.quoted_price("Refused before charging: priced at 1279 credits, above the 1275 credits max_credits leaves for it.") == 1279
+    assert pricing.finalize_estimate(15, round(1279 / 15, 6))["total"] == 1279, "배운 단가의 반올림 오차로 1이 더 붙지 않는다"
+
+    take = await make_draft_take(service)
+    service.morphic.final_quote = 512  # 6초에 1080p 새 생성 단가(510)보다 조금 비싸다
+    first = service.finalize_estimate("S12", 1, take["id"])
+    assert (first["exact"], first["total"]) == (False, 510)
+    await service.start_finalize("S12", 1, take["id"], confirmed_credits=510)
+    await service.wait_idle()
+    failed = next(t for t in service.cut("S12", 1)["takes"] if t["id"] == take["id"])["final"]
+    assert failed["status"] == "failed" and failed["credits_charged"] == 0
+    assert "실제 가격 512 크레딧" in failed["error"] and "Refused" not in failed["error"], "한국어로 안내한다"
+
+    again = service.finalize_estimate("S12", 1, take["id"])
+    assert (again["exact"], again["total"]) == (True, 512)
+    await service.start_finalize("S12", 1, take["id"], confirmed_credits=512)
+    await service.wait_idle()
+    assert next(t for t in service.cut("S12", 1)["takes"] if t["id"] == take["id"])["final"]["status"] == "done"
+
+
+async def test_the_cap_is_the_confirmed_amount_and_a_refusal_teaches_the_price(service):
+    """상한(max_credits)은 작업자가 확인한 금액과 같다. 실제 가격이 더 높으면 Morphic이 과금 없이 거절하고 가격을
+    알려 준다. 같은 조건의 다음 예상은 그 가격이 되고, 다시 확인받으면 생성된다."""
+    service.update_settings(PROJECT)
+    await service.fetch_materials("S12", 1)
+    service.save_draft("S12", 1, prompt_en="@image1 is the first frame.", source="manual", seconds=6)
+    first = service.estimate("S12", 1, "480p", 6)
+    assert (first["total"], first["quoted"]) == (96, False)
+
+    service.morphic.generate_quote = 100
+    started = await service.start_generate("S12", 1, confirmed_credits=96, resolution="480p", seconds=6, force_refs=True)
+    await service.wait_idle()
+    take = next(t for t in service.cut("S12", 1)["takes"] if t["id"] == started["take"]["id"])
+    assert take["status"] == "failed" and take["credits_charged"] == 0
+    assert "실제 가격 100 크레딧" in take["error"] and "Refused" not in take["error"]
+
+    again = service.estimate("S12", 1, "480p", 6)
+    assert (again["total"], again["quoted"]) == (100, True)
+    assert service.estimate("S12", 1, "480p", 7)["quoted"] is False, "다른 조건(길이)에는 쓰지 않는다"
+    started = await service.start_generate("S12", 1, confirmed_credits=100, resolution="480p", seconds=6, force_refs=True)
+    await service.wait_idle()
+    assert next(t for t in service.cut("S12", 1)["takes"] if t["id"] == started["take"]["id"])["status"] == "done"
+    request = list(service.morphic.generations.values())[-1]["request"]
+    assert request["max_credits"] == 100, "상한은 확인한 금액 그대로 보낸다"
+

@@ -401,6 +401,11 @@ class FakeMorphic:
 
     async def generate_video(self, **kwargs: Any) -> dict[str, Any]:
         self._require()
+        quote = getattr(self, "generate_quote", None)  # 시험용: 실제 생성 가격. 상한보다 비싸면 Morphic처럼 과금 없이 거절한다
+        if quote is not None and quote > kwargs["max_credits"]:
+            from .morphic import MorphicError
+
+            raise MorphicError(f"Refused before charging: priced at {quote} credits, above the {kwargs['max_credits']} credits max_credits leaves for it.")
         generation_id = str(uuid.uuid4())
         self.generations[generation_id] = {"request": kwargs, "polls": 0}
         return {"generation_id": generation_id, "estimated_credits": None, "raw": {}}
@@ -413,6 +418,11 @@ class FakeMorphic:
         source = next((g for g in self.generations.values() if g.get("asset_id") == kwargs["asset_id"]), None)
         if source is None or "Draft" not in str(source["request"].get("model")):
             raise RuntimeError("드래프트로 만든 영상만 완성할 수 있습니다.")
+        quote = getattr(self, "final_quote", None)  # 시험용: 실제 완성 가격. 상한보다 비싸면 Morphic처럼 과금 없이 거절한다
+        if quote is not None and quote > kwargs["max_credits"]:
+            from .morphic import MorphicError
+
+            raise MorphicError(f"Refused before charging: priced at {quote} credits, above the {kwargs['max_credits']} credits max_credits leaves for it.")
         generation_id = str(uuid.uuid4())
         request = {"finalize": True, "seconds": source["request"]["seconds"], **kwargs}
         self.generations[generation_id] = {"request": request, "polls": 0}

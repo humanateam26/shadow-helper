@@ -12,6 +12,7 @@ import asyncio
 import json
 import mimetypes
 import re
+import time
 import uuid
 import webbrowser
 from contextlib import asynccontextmanager
@@ -22,11 +23,22 @@ import httpx
 from mcp import ClientSession
 from mcp.client.auth import OAuthClientProvider, TokenStorage
 from mcp.client.streamable_http import streamablehttp_client
-from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata, OAuthToken
+from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata, OAuthMetadata, OAuthToken
 
 from . import APP_NAME, paths
 
 MCP_URL = "https://mcp.morphic.com/mcp"
+# Morphic 인증 서버의 공개 정보(토큰 주소 등). 2026-11-24에 읽은 값을 읽지 못할 때의 대신으로 둔다.
+AUTH_METADATA_URL = "https://api.morphic.com/.well-known/oauth-authorization-server"
+AUTH_METADATA_FALLBACK = {
+    "issuer": "https://api.morphic.com",
+    "authorization_endpoint": "https://api.morphic.com/v1/oauth/authorize",
+    "token_endpoint": "https://api.morphic.com/v1/oauth/token",
+    "response_types_supported": ["code"],
+    "grant_types_supported": ["authorization_code", "refresh_token"],
+    "code_challenge_methods_supported": ["S256"],
+    "token_endpoint_auth_methods_supported": ["none"],
+}
 SCOPES = "projects:read assets:read assets:write generations:write"
 MODEL = "Seedance 2.5"
 ASPECT = "21:9"
@@ -138,6 +150,30 @@ class TokenStore(TokenStorage):
 
     async def set_tokens(self, tokens: OAuthToken) -> None:
         self._write("morphic-tokens", tokens.model_dump_json())
+        # 접근 토큰은 1시간(expires_in 3600)이면 끝난다. 만료 시각을 1분 일찍 잡아 둔다(EXPIRY_MARGIN_S).
+        expires = time.time() + max(0, int(tokens.expires_in or 0) - self.EXPIRY_MARGIN_S) if tokens.expires_in else None
+        self._write("morphic-tokens-expires", None if expires is None else str(int(expires)))
+
+    EXPIRY_MARGIN_S = 60
+
+    def expires_at(self) -> float | None:
+        """저장된 접근 토큰의 만료 시각(초). 예전 형식으로 저장돼 모르면 None."""
+        raw = self._read("morphic-tokens-expires")
+        try:
+            return float(raw) if raw else None
+        except ValueError:
+            return None
+
+    def mark_expired(self) -> None:
+        """다음 연결에서 리프레시 토큰으로 갱신하게 만료된 것으로 표시한다."""
+        self._write("morphic-tokens-expires", "1")
+
+    def can_refresh(self) -> bool:
+        raw = self._read("morphic-tokens")
+        try:
+            return bool(raw and json.loads(raw).get("refresh_token") and self._read("morphic-client"))
+        except json.JSONDecodeError:
+            return False
 
     async def get_client_info(self) -> OAuthClientInformationFull | None:
         raw = self._read("morphic-client")
@@ -148,10 +184,48 @@ class TokenStore(TokenStorage):
 
     def clear(self) -> None:
         self._write("morphic-tokens", None)
+        self._write("morphic-tokens-expires", None)
         self._write("morphic-client", None)
 
     def has_tokens(self) -> bool:
         return bool(self._read("morphic-tokens"))
+
+
+class RefreshingProvider(OAuthClientProvider):
+    """저장된 토큰을 읽을 때 만료 시각도 알려 준다.
+
+    MCP SDK는 저장소에서 읽은 토큰의 만료 시각을 모른 채(token_expiry_time=None) 유효하다고 보고 그대로 보낸다.
+    만료된 토큰이면 Morphic이 401을 주고, SDK는 리프레시 토큰을 쓰지 않고 곧바로 다시 로그인(브라우저)으로 간다.
+    앱은 화면 없이 다시 로그인할 수 없으니 "로그인 필요"가 된다. 앱은 호출마다 연결을 새로 열기 때문에,
+    로그인하고 1시간이 지나면 모든 호출이 이렇게 실패했다(2026-11-24, 드래프트 1080p 완성에서 드러남).
+    만료 시각을 넣어 주면 SDK가 요청 전에 리프레시 토큰으로 갱신하고 새 토큰을 저장한다.
+    """
+
+    _auth_metadata: OAuthMetadata | None = None  # 프로세스에서 한 번만 읽는다
+
+    async def _initialize(self) -> None:
+        await super()._initialize()
+        # 새 연결은 인증 서버 정보를 모르므로 SDK가 리프레시 요청을 https://mcp.morphic.com/token(없는 주소)으로
+        # 보낸다. 실제 토큰 주소는 https://api.morphic.com/v1/oauth/token이다. 그래서 갱신이 늘 실패했다.
+        if self.context.current_tokens and self.context.oauth_metadata is None:
+            self.context.oauth_metadata = await self._metadata()
+        storage = self.context.storage
+        if isinstance(storage, TokenStore) and self.context.current_tokens:
+            expires = storage.expires_at()
+            # 만료 시각을 모르는(예전 형식) 토큰은 지난 것으로 보고 한 번 갱신한다. 0은 "만료 없음"으로 읽히므로 1을 쓴다.
+            self.context.token_expiry_time = max(expires, 1.0) if expires is not None else 1.0
+
+    @classmethod
+    async def _metadata(cls) -> OAuthMetadata:
+        if cls._auth_metadata is None:
+            try:
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    response = await client.get(AUTH_METADATA_URL)
+                    response.raise_for_status()
+                    cls._auth_metadata = OAuthMetadata.model_validate_json(response.content)
+            except (httpx.HTTPError, ValueError):
+                return OAuthMetadata.model_validate(AUTH_METADATA_FALLBACK)
+        return cls._auth_metadata
 
 
 def _find_exception(error: BaseException, kind: type) -> BaseException | None:
@@ -243,7 +317,7 @@ class Morphic:
                 raise NeedsLogin()
             return await asyncio.wait_for(self._callback, timeout=600)
 
-        return OAuthClientProvider(
+        return RefreshingProvider(
             server_url=MCP_URL,
             client_metadata=metadata,
             storage=self.store,
@@ -318,9 +392,19 @@ class Morphic:
             if not self._client_id_url():
                 raise NotConfigured()
             raise NeedsLogin()
-        async with self._session() as session:
-            result = await session.call_tool(tool, arguments, read_timeout_seconds=timedelta(seconds=read_timeout_s))
-        return _payload(result)
+        for attempt in (1, 2):
+            try:
+                async with self._session() as session:
+                    result = await session.call_tool(tool, arguments, read_timeout_seconds=timedelta(seconds=read_timeout_s))
+                return _payload(result)
+            except NeedsLogin:
+                # 만료 시각 전인데 Morphic이 토큰을 거절한 경우: 만료로 표시하고 리프레시 토큰으로 한 번 더 한다.
+                # 리프레시 토큰까지 끝났으면 그때는 정말 다시 로그인해야 한다.
+                if attempt == 1 and self.store.can_refresh():
+                    self.store.mark_expired()
+                    continue
+                raise
+        raise NeedsLogin()
 
     async def list_projects(self, query: str = "", limit: int = 50) -> list[dict[str, Any]]:
         arguments: dict[str, Any] = {"limit": min(max(limit, 1), 50)}

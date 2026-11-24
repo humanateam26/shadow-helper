@@ -402,8 +402,22 @@ class Service:
                 item = next(i for i in record["inputs"] if i["id"] == ref["input_id"])
                 durations.append(float((item.get("meta") or {}).get("duration") or seconds))
         result = pricing.estimate(resolution, seconds, durations)
-        result.update({"resolution": resolution, "seconds": seconds, "model": pricing.MODEL_DRAFT if draft else pricing.MODEL, "draft": draft})
+        model = pricing.MODEL_DRAFT if draft else pricing.MODEL
+        result.update({"resolution": resolution, "seconds": seconds, "model": model, "draft": draft, "quoted": False})
+        # 같은 조건에서 Morphic이 실제 가격을 알려 준 적이 있으면(상한을 넘어 거절됐을 때) 그 값으로 확인받는다.
+        quote = (self.settings.get("price_quotes") or {}).get(pricing.quote_key(model, resolution, seconds, durations))
+        if quote and quote > result["total"]:
+            result.update({"total": int(-(-quote // 1)), "quoted": True})
         return result
+
+    def _take_durations(self, record: dict[str, Any], take: dict[str, Any]) -> list[float]:
+        """테이크가 올린 레퍼런스 영상들의 길이(과금 기준). 예상 계산(_estimate)과 같은 방식이다."""
+        durations = []
+        for ref in take.get("refs") or []:
+            if ref["tag"].startswith("@video"):
+                item = next((i for i in record["inputs"] if i["id"] == ref["input_id"]), {})
+                durations.append(float((item.get("meta") or {}).get("duration") or take["seconds"]))
+        return durations
 
     def cut(self, scene: str, cut: int | str) -> dict[str, Any]:
         record = self.store.load(scene, cut)
@@ -1628,7 +1642,20 @@ class Service:
                 if self._poll < 1:
                     await asyncio.sleep(self._poll)
         except Exception as error:
-            self._patch_take(scene, cut, take_id, {"status": "failed", "stage": "실패", "error": str(error), "credits_charged": 0, "finished_at": now_iso()})
+            message = str(error)
+            quoted = pricing.quoted_price(message)
+            if quoted is not None:
+                # 확인받은 금액(=상한)보다 실제 가격이 높아 Morphic이 과금 없이 거절했다. 같은 조건의 다음 예상에 그 가격을 쓴다.
+                record = self.store.load(scene, cut)
+                take = next((t for t in record["takes"] if t["id"] == take_id), None)
+                if take:
+                    key = pricing.quote_key(take.get("model") or pricing.MODEL, take["resolution"], take["seconds"], self._take_durations(record, take))
+                    self.settings.update({"price_quotes": {key: quoted}})
+                message = (
+                    f"Morphic이 알려 준 실제 가격 {quoted:,.0f} 크레딧이 확인한 금액보다 높아 과금 없이 거절됐습니다. "
+                    f"다시 생성하면 {quoted:,.0f} 크레딧으로 확인받습니다."
+                )
+            self._patch_take(scene, cut, take_id, {"status": "failed", "stage": "실패", "error": message, "credits_charged": 0, "finished_at": now_iso()})
             raise
 
     # 드래프트 1080p 완성 -------------------------------------------------------------
@@ -1757,7 +1784,7 @@ class Service:
                     self.store.mutate(scene, cut, apply)
                     if charged and take.get("seconds"):
                         # 다음 완성부터는 실제 단가로 예상한다.
-                        self.settings.update({"final_credits_per_second": round(charged / float(take["seconds"]), 3)})
+                        self.settings.update({"final_credits_per_second": round(charged / float(take["seconds"]), 6)})
                     return
                 if status in ("failed", "cancelled"):
                     raise morphic.MorphicError(state.get("error_message") or ("완성이 취소되었습니다." if status == "cancelled" else "Morphic에서 1080p 완성에 실패했습니다."))
@@ -1766,7 +1793,19 @@ class Service:
                 if self._poll < 1:
                     await asyncio.sleep(self._poll)
         except Exception as error:
-            self._patch_final(scene, cut, take_id, {"status": "failed", "stage": "실패", "error": str(error), "credits_charged": 0, "finished_at": now_iso()})
+            message = str(error)
+            quoted = pricing.quoted_price(message)
+            if quoted is not None:
+                # Morphic이 상한(max_credits)보다 비싸 과금 없이 거절하며 실제 가격을 알려 준 경우(2026-11-24: 15초 1,279,
+                # 상한 1,275). 그 가격으로 단가를 배워 다음에 누르면 실제 가격으로 확인받는다.
+                seconds = float(next((t for t in self.store.load(scene, cut)["takes"] if t["id"] == take_id), {}).get("seconds") or 0)
+                if seconds:
+                    self.settings.update({"final_credits_per_second": round(quoted / seconds, 6)})
+                message = (
+                    f"Morphic이 알려 준 실제 가격 {quoted:,.0f} 크레딧이 확인한 상한보다 높아 과금 없이 거절됐습니다. "
+                    f"다시 누르면 {quoted:,.0f} 크레딧으로 확인받습니다."
+                )
+            self._patch_final(scene, cut, take_id, {"status": "failed", "stage": "실패", "error": message, "credits_charged": 0, "finished_at": now_iso()})
             raise
 
     async def resume_pending(self) -> int:

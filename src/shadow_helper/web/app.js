@@ -782,8 +782,10 @@ async function openGenerate(force = false) {
     <div class="sum"><span>출력 영상 ${est.seconds}초</span><span>${num(est.output)}</span>
       <span>레퍼런스 영상 (최소 4초 과금)</span><span>${num(est.reference_video)}</span>
       <span class="total">예상 합계</span><span class="total">${num(est.total)} 크레딧</span></div>
+    ${est.quoted ? '<p class="small muted">같은 조건에서 Morphic이 알려 준 실제 가격입니다(앱의 계산보다 높았습니다).</p>' : ''}
+    <p class="small muted">확인한 금액을 Morphic에 상한으로 보냅니다. 실제 가격이 이보다 높으면 과금 없이 거절되고, 그 가격으로 다시 확인받습니다.</p>
     <ul class="refs">${c.refs.map((r) => `<li><span class="t">${r.tag}</span><span>${esc(r.title)}</span></li>`).join('')}</ul>
-    <p class="small muted">프로젝트 <strong>${esc(c.project.name)}</strong> · 오늘 사용 ${num(est.spent_today)}${est.daily_limit ? ` / 한도 ${num(est.daily_limit)}` : ''} 크레딧. 조직 크레딧에서 빠집니다. 실제 과금이 예상의 115%를 넘으면 Morphic이 요청을 거절합니다.</p>
+    <p class="small muted">프로젝트 <strong>${esc(c.project.name)}</strong> · 오늘 사용 ${num(est.spent_today)}${est.daily_limit ? ` / 한도 ${num(est.daily_limit)}` : ''} 크레딧. 조직 크레딧에서 빠집니다.</p>
     ${over ? '<p class="note fail">하루 한도를 넘어 생성할 수 없습니다. 환경설정에서 한도를 바꿀 수 있습니다.</p>' : ''}
     ${force ? '<p class="note fail">레퍼런스 구성이 초안을 만든 때와 다릅니다. 프롬프트의 @image/@video 번호가 지금 순서와 맞는지 확인한 뒤 진행하세요.</p>' : ''}
     <div class="row end"><button class="btn" value="cancel">취소</button>
