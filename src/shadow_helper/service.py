@@ -328,7 +328,7 @@ class Service:
             artifact_id, _ = mk.pick_anchor(await client.variation_resources(variation["id"]))
             if not artifact_id:
                 raise ServiceError("이 샷에는 아직 앵커샷이 없습니다.", 404)
-            folder = Path(self.settings.get("work_dir")) / "cache" / "thumbs"
+            folder = self.settings.work_dir() / "cache" / "thumbs"
             stem = paths.safe_name(f"{scene}_{cut_label(number)}_{label}_{artifact_id}")
             cached = next(iter(folder.glob(f"{stem}.*")), None) if folder.is_dir() else None
             if cached:
@@ -356,6 +356,18 @@ class Service:
             return None
         item = next((i for i in record["inputs"] if i["id"] == input_id), None)
         return _file_url(record["scene"], record["label"], item["file"]) if item and item.get("file") else None
+
+    def _start_seconds(self, record: dict[str, Any], base_version: int | None, base_take: str | None) -> int:
+        """작업자가 길이를 정하지 않았을 때의 출발값: 고치는 초안·테이크의 길이, 없으면 콘티 합."""
+        if base_take:
+            take = next((t for t in record["takes"] if t["id"] == base_take), None)
+            if take and take.get("seconds"):
+                return int(take["seconds"])
+        if base_version is not None:
+            draft = next((d for d in record["drafts"] if d["version"] == int(base_version)), None)
+            if draft and draft.get("seconds"):
+                return int(draft["seconds"])
+        return self._default_seconds(record)
 
     def _default_seconds(self, record: dict[str, Any]) -> int:
         """처음 잡는 생성 길이: 이번에 생성할 샷들의 콘티 길이 합. 콘티에 길이가 없는 샷(수동 샷 등)은 그 샷의 원본 영상 길이를 쓴다.
@@ -1184,12 +1196,15 @@ class Service:
         if not clis.find(cli) and self._cli_runner is clis.run:
             raise ServiceError(f"{clis.NAMES[cli]}가 설치되어 있지 않습니다. 환경설정에서 다른 CLI를 고르거나 설치해 주세요.", 409)
         base_prompt, base_v, base_t = ("", None, None) if fresh else self._draft_base(record, base_version, base_take, instruction)
-        seconds = int(seconds or self._default_seconds(record))
+        seconds_fixed = bool(seconds)
+        seconds = int(seconds or self._start_seconds(record, base_v, base_t))
         refs = prompts.ordered_refs(record, mode)
         cut_dir = self.store.cut_dir(scene, cut)
         cut_dir.mkdir(parents=True, exist_ok=True)
         scene_text = self._scenario_for(record)
-        common = dict(skill=skill, mode=mode, seconds=seconds, refs=refs, cut_dir=cut_dir, instruction=instruction, base_prompt=base_prompt)
+        common = dict(
+            skill=skill, mode=mode, seconds=seconds, seconds_fixed=seconds_fixed, refs=refs, cut_dir=cut_dir, instruction=instruction, base_prompt=base_prompt
+        )
         # 새 대화는 씬 시나리오 전체를 한 번 읽히고, 이어 가는 대화에는 이번 컷 부분만 다시 붙인다.
         request = prompts.build_request(record, scenario=scene_text, scenario_full=True, **common)
         request_cut = prompts.build_request(record, scenario=scene_text, scenario_full=False, **common)
@@ -1199,7 +1214,12 @@ class Service:
         # Codex는 요청문의 경로만으로는 이미지를 열어 보지 않을 수 있어(측정에서 이미지를 연 기록이 없었다) 직접 붙인다.
         images = [cut_dir / ref["file"] for ref in refs if media.is_image(cut_dir / ref["file"])]
         current = self._conversations(scene).get(cli)
-        drafting_here = any(a["kind"] == "draft" and a["scene"] == scene and a["status"] == "running" for a in self._activities.values())
+        # 같은 씬에서 씬 대화를 쓰는(새로 여는 중이거나 이어 가는) 초안이 돌고 있을 때만 막는다. 대화 밖에서 따로 도는
+        # 초안까지 세면, 여러 컷을 한꺼번에 돌린 뒤의 수정 요청이 대화를 못 쓴다(2026-11-24 S74 C01 v2).
+        drafting_here = any(
+            a["kind"] == "draft" and a["scene"] == scene and a["status"] == "running" and a.get("conversation") in ("new", "continue") and a.get("cli") == cli
+            for a in self._activities.values()
+        )
         note = None
         if cli not in clis.RESUMABLE:
             plan = "single"
@@ -1214,6 +1234,7 @@ class Service:
         activity = self._activity("draft", scene, cut, "프롬프트 수정" if base_prompt else "프롬프트 작성")
         how = {"continue": " · 씬 대화 이어 가기", "new": " · 새 대화 (스킬과 자료를 처음부터 읽음)"}.get(plan, "")
         activity["stage"] = f"{clis.NAMES[cli]} 실행 중{how}"
+        activity["conversation"], activity["cli"] = plan, cli
 
         async def work() -> None:
             nonlocal plan, note
@@ -1229,6 +1250,7 @@ class Service:
                 except clis.CliError as error:
                     # 대화 기록이 지워졌거나 로그인이 바뀐 경우. 새 대화로 다시 한다.
                     plan, note = "new", f"씬 대화를 이어 가지 못해 새 대화로 시작했습니다: {str(error)[:200]}"
+                    activity["conversation"] = plan
                     activity["stage"] = f"{clis.NAMES[cli]} 실행 중 · 새 대화 (이어 가기 실패)"
                     result = await asyncio.to_thread(call, request, None)
             else:
@@ -1237,6 +1259,10 @@ class Service:
             parsed = prompts.parse_output(result.text)
             if not parsed["prompt_en"]:
                 raise ServiceError("CLI가 프롬프트를 돌려주지 않았습니다.")
+            # 작업자가 길이를 정하지 않았으면 CLI가 내용에 맞게 정한 길이(설정 줄의 '길이:')를 초안 길이로 쓴다.
+            # 생성은 초안 길이를 쓰므로 예상 크레딧도 따라간다.
+            chosen = None if seconds_fixed else prompts.chosen_seconds(parsed["note"])
+            final_seconds = chosen if chosen and pricing.MIN_SECONDS <= chosen <= pricing.MAX_SECONDS else seconds
             self._append_draft(
                 scene,
                 cut,
@@ -1249,7 +1275,10 @@ class Service:
                     "instruction": instruction.strip(),
                     "base_version": base_v,
                     "base_take": base_t,
-                    "seconds": seconds,
+                    "seconds": final_seconds,
+                    # worker: 작업자가 정함, cli: 내용에 맞게 CLI가 정함, start: CLI가 길이를 적지 않아 출발값을 씀
+                    "seconds_by": "worker" if seconds_fixed else ("cli" if final_seconds == chosen else "start"),
+                    "seconds_start": seconds,
                     "prompt_en": parsed["prompt_en"],
                     "prompt_ko": parsed["prompt_ko"],
                     "note": parsed["note"],
@@ -1292,12 +1321,14 @@ class Service:
         if not (skill_dir / "SKILL.md").is_file():
             raise ServiceError(f"스킬을 찾을 수 없습니다: skills/{skill}", 409)
         base_prompt, base_v, _ = self._draft_base(record, base_version, None, instruction)
-        seconds = int(seconds or self._default_seconds(record))
+        seconds_fixed = bool(seconds)
+        seconds = int(seconds or self._start_seconds(record, base_v, None))
         cut_dir = self.store.cut_dir(scene, cut)
         request = prompts.build_request(
             record,
             skill=skill,
             mode=mode,
+            seconds_fixed=seconds_fixed,
             seconds=seconds,
             refs=prompts.ordered_refs(record, mode),
             cut_dir=cut_dir,
@@ -1311,6 +1342,8 @@ class Service:
             "skill": skill,
             "mode": mode,
             "seconds": seconds,
+            # False면 seconds는 출발값이다. 내용에 맞게 정한 길이를 save_draft(seconds=…)로 저장한다.
+            "seconds_fixed": seconds_fixed,
             "base_version": base_v,
             "skill_file": str(skill_dir / "SKILL.md"),
             "reference_files": references,
@@ -1629,7 +1662,7 @@ class Service:
 
     # 씬 이어보기, 내보내기 ----------------------------------------------------
     def export_dir(self, scene: str) -> Path:
-        return Path(self.settings.get("work_dir")) / "exports" / paths.safe_name(scene)
+        return self.settings.work_dir() / "exports" / paths.safe_name(scene)
 
     def reel(self, scene: str) -> dict[str, Any]:
         """씬을 순서대로 이어 볼 목록. 한 칸은 테이크 하나이고, 그 테이크가 담은 샷(컷 전체일 수도, 몇 샷일 수도)을 나타낸다."""

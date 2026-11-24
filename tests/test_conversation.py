@@ -143,3 +143,17 @@ def test_codex_conversation_size_comes_from_its_session_log(tmp_path, monkeypatc
     (folder / "rollout-2026-11-24T11-49-49-th-1.jsonl").write_text("\n".join(json.dumps(e) for e in events), encoding="utf-8")
     assert clis._codex_context("th-1") == (104631, 475000)
     assert clis._codex_context("th-2") == (0, 0)
+
+
+async def test_drafts_running_outside_the_conversation_do_not_block_it(make_service):
+    """여러 컷을 한꺼번에 돌린 뒤의 수정 요청이 대화를 못 쓰던 문제(S74 C01 v2): 대화 밖에서 도는 초안은 막지 않는다."""
+    cli = RecordingCli()
+    service = make_service(cli_runner=cli)
+    await service.fetch_materials("S12", 1)
+    await draft(service, 1)
+    service._activities["other"] = {"id": "other", "kind": "draft", "scene": "S12", "cut": "C02", "status": "running", "conversation": "single", "cli": "claude"}
+    detail = await draft(service, 1, instruction="한숨을 넣어 줘")
+    assert detail["drafts"][-1]["conversation"] == "continue"
+    service._activities["other"]["conversation"] = "continue"
+    detail = await draft(service, 1, instruction="한 번 더")
+    assert detail["drafts"][-1]["conversation"] == "single", "대화를 쓰는 초안이 돌고 있으면 같은 대화에 끼어들지 않는다"

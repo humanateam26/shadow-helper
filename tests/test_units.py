@@ -212,3 +212,14 @@ async def test_shot_observation_lists_the_characters_on_screen():
     client = mk.MkClient("http://mk.test", transport=httpx.MockTransport(lambda request: httpx.Response(200, json=body)))
     assert (await client.shot_observation("S02-C02-B"))["characters"] == ["RIDER", "JEONGMIN"]
     await client.aclose()
+
+
+def test_empty_work_dir_setting_means_the_default_folder(tmp_path, monkeypatch):
+    """작업 폴더를 비워 두면(기본) 썸네일·내보내기도 기본 작업 폴더에 쌓인다. 앱을 켠 폴더(레포 등)에 쌓이면 안 된다."""
+    from shadow_helper import paths
+    from shadow_helper.service import Service
+
+    monkeypatch.setenv("SHADOW_HELPER_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(paths, "default_work_dir", lambda: tmp_path / "default-work")
+    service = Service(Settings(tmp_path / "home" / "settings.json"))
+    assert service.export_dir("S12") == tmp_path / "default-work" / "exports" / "S12"

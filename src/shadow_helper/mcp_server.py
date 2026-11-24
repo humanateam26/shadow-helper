@@ -367,7 +367,8 @@ async def wait(scene: str, cut: int, seconds: int = 50) -> str:
 @mcp.tool(structured_output=False)
 async def get_brief(scene: str, cut: int, instruction: str = "", seconds: int | None = None) -> str:
     """직접 프롬프트를 쓸 때 쓴다. 읽어야 할 스킬 파일 경로(SKILL.md, references)와 이 컷의 작업 요청문(콘티, @image/@video 번호, 파일 경로)을 준다.
-    instruction을 주면 최신 초안을 고치는 요청문이 된다. 스킬 파일을 읽고 그 형식대로 쓴 뒤 save_draft로 저장한다."""
+    instruction을 주면 최신 초안을 고치는 요청문이 된다. 스킬 파일을 읽고 그 형식대로 쓴 뒤 save_draft로 저장한다.
+    seconds를 주지 않으면 길이는 출발값(seconds_fixed=false)이다. 콘티 초를 그대로 믿지 말고 대사·행동에 맞게 정해 save_draft(seconds=…)로 저장한다."""
     return _out(await _call("GET", _path(scene, cut, "/brief"), params={"instruction": instruction, "seconds": seconds}))
 
 

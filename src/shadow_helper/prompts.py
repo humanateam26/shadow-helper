@@ -129,6 +129,7 @@ def build_request(
     base_prompt: str = "",
     scenario: dict[str, Any] | None = None,
     scenario_full: bool = True,
+    seconds_fixed: bool = True,
 ) -> str:
     lines = [
         f"너는 지금 `{skill}` 스킬을 실행한다. 현재 작업 폴더의 SKILL.md를 처음부터 끝까지 읽고,",
@@ -137,7 +138,8 @@ def build_request(
         "",
         "## 컷",
         f"- 씬·컷: {data['scene']} {data['label']}" + (f" — {data['title']}" if data.get("title") else ""),
-        f"- 방식: {mode} · 화면비 21:9 · 생성 길이 {seconds}초",
+        f"- 방식: {mode} · 화면비 21:9 · "
+        + (f"생성 길이 {seconds}초 (작업자가 정함)" if seconds_fixed else f"생성 길이는 내용에 맞게 정한다 (출발값 {seconds}초)"),
     ]
     if data.get("runtime_seconds"):
         lines.append(f"- 콘티 길이: {data['runtime_seconds']}초")
@@ -159,7 +161,7 @@ def build_request(
             if origin.get("cut") and int(origin["cut"]) != int(data["cut"]):
                 head += f" [원래 C{int(origin['cut']):02d}의 샷 {origin.get('label')}]"
             if shot.get("runtime_seconds"):
-                head += f" ({shot['runtime_seconds']}초)"
+                head += f" (콘티 {shot['runtime_seconds']}초)"
             if shot.get("note"):
                 parts.append(f"작업자 메모: {shot['note']}")
             lines.append(head + (": " + " / ".join(parts) if parts else ""))
@@ -223,7 +225,7 @@ def build_request(
     if instruction.strip():
         lines += ["", "## 요청" if base_prompt.strip() else "## 추가 지시", instruction.strip()]
 
-    lines += ["", *LENGTH_RULES]
+    lines += ["", *timing_rules(seconds, fixed=seconds_fixed), "", *LENGTH_RULES]
     lines += [
         "",
         "## 출력",
@@ -245,6 +247,36 @@ LENGTH_RULES = [
     " 콘티의 초점 항목(심도, 포커스 면, 포커스 전환, 포커스 의도)은 그 샷의 카메라 설명 안에 한 구절로만 녹인다.",
     "- 전체 상한: 멀티컷 1,600단어, 싱글컷 1,000단어.",
 ]
+
+def timing_rules(seconds: int, *, fixed: bool) -> list[str]:
+    """길이와 샷 나누기 지침. 콘티의 초는 촬영 계획일 뿐, 실제 생성에서는 맞지 않을 때가 더 많다(작업자 경험, 2026-11-24).
+
+    작업자가 길이를 적지 않았으면 CLI가 내용에 맞게 정하고 설정 줄의 '길이:'에 적는다. 앱은 그 값을 초안 길이로 쓴다.
+    """
+    rules = [
+        "## 길이와 샷 나누기",
+        "- 콘티의 샷별 초는 참고값이다. 그대로 따르지 말고, 대사(시나리오 원문·작업자 요청)를 말하는 데 걸리는 시간과"
+        " 행동·연기가 끝나는 데 필요한 시간으로 샷 길이를 정한다. 작업자가 대사나 행동을 더해 달라고 하면 그만큼 길이를 늘린다.",
+        "- 대사와 행동은 샷 경계를 넘어 이어질 수 있다. 카메라(샷 크기·앵글)만 바뀌고 말과 움직임은 끊기지 않게 쓸 수 있다.",
+    ]
+    if fixed:
+        rules.append(f"- 전체 길이는 작업자가 정한 {seconds}초로 고정이다. 내용이 넘치거나 남으면 무엇을 줄이거나 늘렸는지 '가정' 줄에 적는다.")
+    else:
+        rules.append(
+            f"- 전체 길이는 4~30초 정수에서 내용에 맞게 정한다(출발값 {seconds}초는 콘티나 앞 초안에서 온 값이다)."
+            " 정한 값을 설정 줄의 '길이:'에 적고, 출발값과 다르면 이유를 '가정' 줄에 적는다."
+        )
+    return rules
+
+
+_LENGTH = re.compile(r"길이\s*[:：]\s*(\d+)\s*(?:s|초|sec)", re.IGNORECASE)
+
+
+def chosen_seconds(note: str) -> int | None:
+    """CLI가 설정 줄에 적은 길이("길이: 12s"). 없으면 None."""
+    match = _LENGTH.search(note or "")
+    return int(match.group(1)) if match else None
+
 
 RESUME_HEAD = (
     "이 대화에서 앞서 읽은 스킬 지침(SKILL.md와 references) 그대로 다음 컷의 프롬프트를 작성한다. "

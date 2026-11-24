@@ -284,3 +284,29 @@ async def test_props_and_backgrounds_come_in_switched_off(service):
     assert kinds.index("prop") < kinds.index("anchor") and kinds.index("sheet") < kinds.index("prop"), "i2v: 시트 → 배경 → 소품 → 앵커"
     request = service.brief("S20", 1)["request"]
     assert "소품 레퍼런스 보석함" in request and "설명: A small ivory jewelry case with a gold clasp." in request
+
+
+async def test_conti_seconds_are_only_a_starting_point(make_service):
+    """콘티의 초는 맞지 않을 때가 많다. 작업자가 길이를 적지 않으면 CLI가 대사·행동에 맞게 정하고(설정 줄의 '길이:'),
+    그 값이 초안 길이가 된다. 적으면 그 길이로 고정한다. 수정 요청은 앞 초안의 길이에서 출발한다."""
+    from fakes_helpers import RecordingCli
+
+    service = make_service(cli_runner=RecordingCli())  # 가짜 CLI는 설정 줄에 "길이: 8s"를 쓴다
+    await service.fetch_materials("S12", 1)
+    brief = service.brief("S12", 1)
+    assert brief["seconds"] == 6 and brief["seconds_fixed"] is False
+    request = brief["request"]
+    assert "생성 길이는 내용에 맞게 정한다 (출발값 6초)" in request and "## 길이와 샷 나누기" in request
+    assert "(콘티 2.0초)" in request and "샷 경계를 넘어 이어질 수 있다" in request
+    assert "생성 길이 10초 (작업자가 정함)" in service.brief("S12", 1, seconds=10)["request"]
+
+    await service.start_draft("S12", 1)
+    await service.wait_idle()
+    latest = service.cut("S12", 1)["drafts"][-1]
+    assert (latest["seconds"], latest["seconds_by"], latest["seconds_start"]) == (8, "cli", 6)
+    assert service.brief("S12", 1, instruction="대사를 하나 더")["request"].count("출발값 8초") == 2, "수정은 앞 초안 길이에서 출발"
+
+    await service.start_draft("S12", 1, seconds=10)
+    await service.wait_idle()
+    latest = service.cut("S12", 1)["drafts"][-1]
+    assert (latest["seconds"], latest["seconds_by"]) == (10, "worker")

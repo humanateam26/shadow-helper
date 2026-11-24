@@ -530,6 +530,13 @@ async function ensureEstimate() {
 
 const currentDraft = (c, ui) => (c.drafts.length ? c.drafts.find((d) => d.version === ui.version) || c.drafts[c.drafts.length - 1] : null);
 const diffHtml = (diff) => diff.map((d) => `<p class="${d.op === '-' ? 'minus' : 'plus'}">${d.op === '-' ? '−' : '+'} ${esc(d.text)}</p>`).join('');
+// 바뀐 부분은 길어서 접어 둔다. 펼친 것은 화면이 3초마다 다시 그려져도 펼친 채로 둔다(cutUi().diffOpen).
+const diffBlock = (key, title, diff) => {
+  const open = (cutUi().diffOpen || {})[key];
+  const added = diff.filter((d) => d.op !== '-').length;
+  return `<details class="diff stack tight" data-diff="${esc(key)}"${open ? ' open' : ''}>
+    <summary><b>${esc(title)}</b> <span class="dim">문장 ${diff.length - added}개 빠지고 ${added}개 더해짐${open ? '' : ' · 눌러서 보기'}</span></summary>${diffHtml(diff)}</details>`;
+};
 
 function renderCut() {
   const c = state.data.cut;
@@ -598,10 +605,10 @@ function renderCut() {
     draftPanel = `<div class="sub">
       <div class="row"><h3>프롬프트 초안</h3>
         <div class="versions" role="group" aria-label="초안 버전">${c.drafts.map((d) => `<button class="btn sm" data-act="version" data-v="${d.version}" aria-pressed="${d.version === draft.version}">v${d.version}</button>`).join('')}</div>
-        <span class="dim">${esc(by)} · ${fmtTime(draft.created_at)} · ${draft.seconds}초${draft.version !== latest.version ? ' · 최신 버전이 아닙니다' : ''}</span></div>
+        <span class="dim">${esc(by)} · ${fmtTime(draft.created_at)} · ${draft.seconds}초${draft.seconds_by === 'cli' && draft.seconds_start !== draft.seconds ? ` (내용에 맞게 CLI가 정함 · 출발 ${draft.seconds_start}초)` : ''}${draft.version !== latest.version ? ' · 최신 버전이 아닙니다' : ''}</span></div>
       ${draft.instruction ? `<p class="small"><span class="label">요청</span> ${esc(draft.instruction)}</p>` : ''}
       ${draft.conversation_note ? `<p class="small dim">${esc(draft.conversation_note)}</p>` : ''}
-      ${draft.diff?.length ? `<div class="diff stack tight"><h3>v${draft.version - 1}에서 바뀐 부분</h3>${diffHtml(draft.diff)}</div>` : ''}
+      ${draft.diff?.length ? diffBlock(`draft-${draft.version}`, `v${draft.version - 1}에서 바뀐 부분`, draft.diff) : ''}
       ${body}</div>`;
   }
   const base = ui.baseTake ? `<p class="note row">${ui.baseTake}의 프롬프트를 바탕으로 고칩니다.<button class="btn sm" data-act="base-clear">취소</button></p>` : '';
@@ -630,7 +637,7 @@ function renderCut() {
           <textarea id="instruction" rows="3" data-input="instruction" placeholder="${hasDrafts ? '예: 손 동작을 박자에 맞춰 더 빠르게. 돌아보기 전에 반 박자 멈춤.' : '예: 대사는 없음. 마지막 1초는 표정만.'}">${esc(ui.instruction)}</textarea></div>
         ${base}
         <div class="row">
-          <label class="row" style="gap:6px">길이(초)<input type="number" id="seconds" class="w-s" min="4" max="30" data-input="seconds" value="${esc(ui.seconds)}" placeholder="${c.seconds_default}"></label>
+          <label class="row" style="gap:6px" title="비워 두면 CLI가 대사·행동에 맞게 정합니다(콘티 합 또는 앞 초안 길이에서 출발). 적으면 그 길이로 고정합니다.">길이(초)<input type="number" id="seconds" class="w-s" min="4" max="30" data-input="seconds" value="${esc(ui.seconds)}" placeholder="자동"></label>
           ${hasDrafts
             ? `<button class="btn primary" data-act="draft-run"${drafting ? ' disabled' : ''}>요청대로 고쳐 새 버전 만들기</button><button class="btn" data-act="draft-fresh"${drafting ? ' disabled' : ''}>처음부터 다시 쓰기</button>`
             : `<button class="btn primary" data-act="draft-fresh"${drafting ? ' disabled' : ''}>프롬프트 생성</button>`}
@@ -686,7 +693,7 @@ function renderCut() {
           <div class="stack">
             <div class="stack tight"><h3>한글 요약</h3><p class="prompt ko">${esc(t.prompt_ko || '(없음)')}</p></div>
             ${t.instruction ? `<div class="stack tight"><h3>수정 요청</h3><p class="small">${esc(t.instruction)}</p></div>` : ''}
-            ${t.diff?.length ? `<div class="diff stack tight"><h3>앞 테이크에서 바뀐 부분</h3>${diffHtml(t.diff)}</div>` : ''}
+            ${t.diff?.length ? diffBlock(`take-${t.id}`, '앞 테이크에서 바뀐 부분', t.diff) : ''}
             <div class="stack tight"><h3>레퍼런스 연결</h3><ul class="refs">${t.refs.map((r) => `<li><span class="t">${esc(r.tag)}</span><span>${esc(r.title)}</span></li>`).join('')}</ul></div>
           </div>
         </div>
@@ -1150,6 +1157,14 @@ document.addEventListener('change', (event) => {
   const el = event.target.closest('[data-change]');
   if (el && changes[el.dataset.change]) changes[el.dataset.change](el);
 });
+document.addEventListener('toggle', (event) => {
+  const el = event.target;
+  if (el instanceof HTMLDetailsElement && el.dataset.diff && state.route.page === 'cut') {
+    (cutUi().diffOpen ||= {})[el.dataset.diff] = el.open;
+    const hint = el.querySelector('summary .dim');
+    if (hint) hint.textContent = hint.textContent.replace(' · 눌러서 보기', '') + (el.open ? '' : ' · 눌러서 보기');
+  }
+}, true);
 document.addEventListener('input', (event) => {
   const el = event.target.closest('[data-input]');
   if (!el) return;
