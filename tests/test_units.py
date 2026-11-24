@@ -77,26 +77,64 @@ def test_anchor_choice_prefers_the_approved_image():
     assert mk.pick_anchor({}) == (None, "")
 
 
-def test_characters_follow_cut_ranges():
+def test_cut_ranges_swap_a_characters_sheet_and_keep_the_others():
+    """master-keyframe의 컷 범위는 그 범위에서 시트를 바꾸는 규칙이다. 범위 밖의 캐릭터가 빠지지 않는다."""
     payload = {
         "current": {
             "snapshot": {
                 "bindings": [
-                    {"character_id": "A", "status": "RESOLVED", "relative_path": "a.png"},
-                    {"character_id": "B", "status": "MISSING", "relative_path": None},
+                    {"character_id": "MINA", "status": "RESOLVED", "relative_path": "mina.png"},
+                    {"character_id": "SORA", "status": "RESOLVED", "relative_path": "sora.png"},
+                    {"character_id": "GONE", "status": "MISSING", "relative_path": None},
                 ],
-                "cut_ranges": [
-                    {"character_id": "A", "relative_path": "a.png", "start_cut": 2, "end_cut": 4},
-                    {"character_id": "C", "relative_path": "c.png", "start_cut": 5},
-                ],
+                "cut_ranges": [{"character_id": "MINA", "relative_path": "mina_stage.png", "start_cut": 2, "end_cut": 4}],
             }
         }
     }
-    assert [c["character_id"] for c in mk.characters_for_cut(payload, 3)] == ["A"]
-    assert [c["character_id"] for c in mk.characters_for_cut(payload, 7)] == ["C"]
-    assert mk.characters_for_cut(payload, 1) == []
-    payload["current"]["snapshot"]["cut_ranges"] = []
-    assert mk.characters_for_cut(payload, 1) == [{"character_id": "A", "relative_path": "a.png", "in_range": None}]
+    sheets = lambda cut: [(c["character_id"], c["relative_path"], c["in_range"], c["shots"]) for c in mk.characters_for_cut(payload, cut)]  # noqa: E731
+    assert sheets(1) == [("MINA", "mina.png", None, None), ("SORA", "sora.png", None, None)]
+    assert sheets(3) == [("MINA", "mina_stage.png", True, None), ("SORA", "sora.png", None, None)]
+    assert sheets(5)[0] == ("MINA", "mina.png", None, None)
+    del payload["current"]["snapshot"]["cut_ranges"]  # 범위를 등록하지 않은 씬에는 키가 없다
+    assert sheets(3)[0] == ("MINA", "mina.png", None, None)
+
+
+def test_a_cut_range_can_start_in_the_middle_of_a_cut():
+    """경계가 샷까지 내려가면(S58: 5컷 B ~ 11컷 A) 한 컷에 두 시트가 생기고, 어느 샷용인지 적는다.
+
+    수동 샷의 경계 값은 label이 아니라 variation id다.
+    """
+    cards = [
+        {"cut_number": 5, "label": "A", "id": "S58-C05-A", "display_code": "S58-C05-A", "origin": "CONTI", "bound": "A"},
+        {"cut_number": 5, "label": "B", "id": "S58-C05-B", "display_code": "S58-C05-B", "origin": "CONTI", "bound": "B"},
+        {"cut_number": 5, "label": None, "id": "S58-C05-M1", "display_code": "S58-C05-EX-1", "origin": "MANUAL", "bound": "S58-C05-M1"},
+        {"cut_number": 11, "label": "A", "id": "S58-C11-A", "display_code": "S58-C11-A", "origin": "CONTI", "bound": "A"},
+        {"cut_number": 11, "label": "B", "id": "S58-C11-B", "display_code": "S58-C11-B", "origin": "CONTI", "bound": "B"},
+    ]
+    payload = {
+        "variations": cards,
+        "current": {
+            "snapshot": {
+                "bindings": [{"character_id": "JIHO", "status": "RESOLVED", "relative_path": "jiho.png"}],
+                "cut_ranges": [
+                    {"character_id": "JIHO", "relative_path": "sunglass.png", "start_cut": 5, "start_variation": "B", "end_cut": 11, "end_variation": "A"}
+                ],
+            }
+        },
+    }
+    sheets = lambda cut: [(c["relative_path"], c["shots"]) for c in mk.characters_for_cut(payload, cut)]  # noqa: E731
+    assert sheets(5) == [("jiho.png", ["A"]), ("sunglass.png", ["B", "EX-1"])]
+    assert sheets(8) == [("sunglass.png", None)]
+    assert sheets(11) == [("sunglass.png", ["A"]), ("jiho.png", ["B"])]
+    payload["current"]["snapshot"]["cut_ranges"][0].update(start_variation="S58-C05-M1")
+    assert sheets(5) == [("jiho.png", ["A", "B"]), ("sunglass.png", ["EX-1"])]
+
+
+def test_manual_shots_are_named_like_master_keyframe_shows_them():
+    assert mk.shot_label({"id": "S02-C02-A", "label": "A", "display_code": "S02-C02-A"}) == "A"
+    assert mk.shot_label({"id": "S02-C02-MD89842", "label": None, "display_code": "S02-C02-EX-1"}) == "EX-1"
+    assert mk.shot_label({"id": "S02-C02-MD89842", "label": None, "display_code": None}) == "S02-C02-MD89842"
+    assert mk.id_tail({"id": "S02-C02-MD89842"}) == "MD89842"
 
 
 def test_d3d_job_bodies():
@@ -164,3 +202,13 @@ async def test_master_keyframe_reached_through_its_screen_port():
     with pytest.raises(mk.MkError, match="주소와 포트"):
         await wrong.health()
     await wrong.aclose()
+
+
+async def test_shot_observation_lists_the_characters_on_screen():
+    """확정된 샷 관찰의 bindings가 화면 속 인물을 캐릭터에 잇는다. 알아볼 수 없는 인물(NOT_OBSERVABLE)은 캐릭터가 아니다."""
+    import httpx
+
+    body = {"current_confirmed": {"status": "CONFIRMED", "observation": {"bindings": {"P1": "RIDER", "P2": "NOT_OBSERVABLE", "P3": "JEONGMIN", "P4": "RIDER"}}}}
+    client = mk.MkClient("http://mk.test", transport=httpx.MockTransport(lambda request: httpx.Response(200, json=body)))
+    assert (await client.shot_observation("S02-C02-B"))["characters"] == ["RIDER", "JEONGMIN"]
+    await client.aclose()

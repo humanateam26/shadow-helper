@@ -23,7 +23,7 @@ async def prepare_cut(service, scene="S17", cut=3):
 
 async def test_scenes_and_cuts_come_from_master_keyframe(service):
     scenes = await service.scenes()
-    assert [s["code"] for s in scenes["scenes"]] == ["S12", "S17"]
+    assert [s["code"] for s in scenes["scenes"]] == ["S12", "S17", "S20"]
     assert scenes["master_keyframe"]["ok"] is True
 
     cuts = await service.cuts("S17")

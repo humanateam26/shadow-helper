@@ -106,7 +106,7 @@ const GROUPS = { picked: '채택', partial: '일부 채택', review: '검토 대
 const TAKE_STATUS = { queued: '대기', running: '생성 중', done: '완료', failed: '실패', cancelled: '취소' };
 const CONTI = [['shot_size', '샷 크기'], ['lens', '렌즈'], ['camera_position', '카메라 위치'], ['movement', '카메라 무브'], ['directing_point', '연출 포인트'], ['dof', '심도'], ['primary_focus', '포커스'], ['focus_planes', '포커스 면'], ['focus_transition', '포커스 전환'], ['focus_purpose', '포커스 의도']];
 const SUMMARY = [['target_summary', '이 컷의 내용'], ['source_summary', '극적 맥락'], ['continuity_before', '앞 상황'], ['continuity_after', '뒤 상황']];
-const KINDS = [['previz', '프리비즈 영상'], ['blockout', '블록아웃 (이미 만든 것)'], ['anchor', '앵커샷'], ['sheet', '캐릭터 시트'], ['background', '배경 레퍼런스']];
+const KINDS = [['previz', '프리비즈 영상'], ['blockout', '블록아웃 (이미 만든 것)'], ['anchor', '앵커샷'], ['sheet', '캐릭터 시트'], ['background', '배경 레퍼런스'], ['prop', '소품 레퍼런스']];
 const CLI_NAME = { claude: 'Claude Code', codex: 'Codex CLI', gemini: 'Gemini CLI' };
 
 // 라우팅 ----------------------------------------------------------------------
@@ -258,8 +258,13 @@ function renderBoard() {
           <p class="dim">${esc(note)}</p>
         </div></a>`;
     }).join('');
-    main = `<div class="page-head"><div class="title-row"><h1>${esc(d.code)}</h1>${d.cuts.title ? `<span>${esc(d.cuts.title)}</span>` : ''}<p class="muted">${summary}</p></div>
-        <a class="btn" href="#/reel/${enc(d.code)}">이어보기 · 내보내기</a></div>
+    const sc = d.cuts.scenario || {};
+    const scLine = sc.error ? `시나리오를 읽지 못했습니다: ${sc.error}`
+      : sc.source === 'scene' ? `시나리오: 이 씬에 직접 넣음 · 컷 ${(sc.cuts || []).length}개`
+      : sc.source === 'folder' ? `시나리오: ${sc.file} · 컷 ${(sc.cuts || []).length}개`
+      : '시나리오 없음 — 넣으면 프롬프트를 만들 때 함께 읽힙니다';
+    main = `<div class="page-head"><div class="title-row"><h1>${esc(d.code)}</h1>${d.cuts.title ? `<span>${esc(d.cuts.title)}</span>` : ''}<p class="muted">${summary}</p><p class="small ${sc.source && !sc.error ? 'dim' : 'warn'}">${esc(scLine)}</p></div>
+        <div class="row"><button type="button" class="btn" data-act="scenario-open">${sc.source ? '시나리오' : '시나리오 넣기'}</button><a class="btn" href="#/reel/${enc(d.code)}">이어보기 · 내보내기</a></div></div>
       ${notice}
       <div class="filters" role="group" aria-label="상태로 걸러 보기">${filters}</div>
       ${shown.length ? `<div class="cards">${cards}</div>`
@@ -459,7 +464,29 @@ async function openShotPicker(replace) {
   dialog.showModal();
 }
 
-// 컷 --------------------------------------------------------------------------
+// 씬 시나리오 -------------------------------------------------------------------
+async function openScenario() {
+  const code = state.data.code;
+  if (!code) return;
+  const info = await run(() => api('GET', `/api/scenes/${enc(code)}/scenario?text=true`));
+  if (!info) return;
+  const where = info.source === 'scene' ? '이 씬에 직접 넣은 시나리오'
+    : info.source === 'folder' ? `시나리오 폴더의 ${info.file}` : '아직 없음';
+  const cuts = info.cuts?.length ? ` · 컷 ${info.cuts.length}개 (${info.cuts.map((n) => `#${n}`).join(' ')})` : '';
+  dialog.className = 'wide';
+  dialog.innerHTML = `<div class="stack">
+    <div class="row" style="justify-content:space-between"><h2 id="dialog-title">${esc(code)} 시나리오</h2><button type="button" class="btn sm" data-act="dialog-close">닫기</button></div>
+    <p class="muted small">지금 쓰는 것: ${esc(where)}${esc(cuts)}</p>
+    <p class="muted small">프롬프트를 만들 때 씬 대화를 새로 시작하면 씬 전체를, 대화를 이어 갈 때는 그 컷 부분을 함께 줍니다. 컷마다 <span class="mono">[CUT #1]</span> 같은 표시가 있으면 컷별로 나눠 씁니다. 여기 넣은 것이 환경설정의 시나리오 폴더보다 먼저입니다.</p>
+    ${info.error ? `<p class="note fail">${esc(info.error)}</p>` : ''}
+    <div class="row"><label class="btn sm">텍스트 파일 열기<input type="file" accept=".txt,text/plain" data-change="scenario-file" hidden></label><span class="dim small">UTF-8 텍스트(.txt)</span></div>
+    <textarea id="scenario-text" rows="18" aria-label="시나리오 원문" placeholder="S# 2 공연장 외곽. N.&#10;&#10;[CUT #1] 부감 비행 샷 :&#10;…">${esc(info.text || '')}</textarea>
+    <div class="row"><button type="button" class="btn primary" data-act="scenario-save">이 씬에 넣기</button>${info.source === 'scene' ? '<button type="button" class="btn" data-act="scenario-clear">직접 넣은 것 지우기</button>' : ''}</div>
+  </div>`;
+  dialog.onclose = null;
+  dialog.showModal();
+}
+
 // 컷 --------------------------------------------------------------------------
 const cutKey = () => `${state.route.scene}/${state.route.cut}`;
 const cutPath = (tail = '') => `/api/cuts/${enc(state.route.scene)}/${enc(state.route.cut)}${tail}`;
@@ -544,7 +571,8 @@ function renderCut() {
   let draftPanel = '';
   if (draft) {
     const latest = c.drafts[c.drafts.length - 1];
-    const by = draft.source === 'cli' ? `${CLI_NAME[draft.cli] || draft.cli}${draft.model ? ` · ${draft.model}` : ''}${draft.effort ? ` · ${draft.effort}` : ''}`
+    const convWord = { continue: '씬 대화 이어서', new: '새 대화', single: '대화 밖에서 한 번' }[draft.conversation];
+    const by = draft.source === 'cli' ? `${CLI_NAME[draft.cli] || draft.cli}${draft.model ? ` · ${draft.model}` : ''}${draft.effort ? ` · ${draft.effort}` : ''}${convWord ? ` · ${convWord}` : ''}${draft.elapsed_s ? ` · ${Math.round(draft.elapsed_s)}초` : ''}`
       : draft.source === 'agent' ? `대화 중인 에이전트${draft.cli ? ` (${draft.cli})` : ''}가 저장` : '직접 수정';
     const est = ui.estimate || {};
     const generating = running.some((a) => a.kind === 'generate');
@@ -572,10 +600,24 @@ function renderCut() {
         <div class="versions" role="group" aria-label="초안 버전">${c.drafts.map((d) => `<button class="btn sm" data-act="version" data-v="${d.version}" aria-pressed="${d.version === draft.version}">v${d.version}</button>`).join('')}</div>
         <span class="dim">${esc(by)} · ${fmtTime(draft.created_at)} · ${draft.seconds}초${draft.version !== latest.version ? ' · 최신 버전이 아닙니다' : ''}</span></div>
       ${draft.instruction ? `<p class="small"><span class="label">요청</span> ${esc(draft.instruction)}</p>` : ''}
+      ${draft.conversation_note ? `<p class="small dim">${esc(draft.conversation_note)}</p>` : ''}
       ${draft.diff?.length ? `<div class="diff stack tight"><h3>v${draft.version - 1}에서 바뀐 부분</h3>${diffHtml(draft.diff)}</div>` : ''}
       ${body}</div>`;
   }
   const base = ui.baseTake ? `<p class="note row">${ui.baseTake}의 프롬프트를 바탕으로 고칩니다.<button class="btn sm" data-act="base-clear">취소</button></p>` : '';
+  // 씬 대화: 첫 초안에서 스킬과 자료를 읽고, 다음 초안부터는 같은 대화를 이어 가서 빠르다.
+  const conv = c.conversation || {};
+  let convLine = '';
+  if (conv.resumable) {
+    const status = conv.active
+      ? `씬 대화를 이어 갑니다 · 이 대화의 초안 ${conv.drafts}개 (${(conv.cuts || []).join(', ')}). 스킬과 자료를 다시 읽지 않아 더 빠릅니다.`
+      : conv.next_new_reason
+        ? `${conv.next_new_reason} — 다음 초안은 새 대화로 시작합니다(스킬과 자료를 처음부터 읽어 몇 분 걸립니다).`
+        : '이 씬의 첫 초안은 새 대화로 시작합니다(스킬과 자료를 처음부터 읽어 몇 분 걸립니다).';
+    convLine = `<div class="row small dim"><span>${esc(status)}</span>${conv.active
+      ? `<label class="row" style="gap:6px"><input type="checkbox" data-change="newconv"${ui.newConversation ? ' checked' : ''}${drafting ? ' disabled' : ''}>새 대화로 시작</label>`
+      : ''}</div>`;
+  }
   put('cut-new', `<div class="page" style="padding-bottom:0"><section class="panel" aria-label="새 테이크">
     <header><h2>새 테이크</h2><span class="muted small">스킬로 프롬프트를 만들고, 확인한 뒤 생성합니다. 대화 중인 에이전트에게 시켜도 여기 같은 기록에 쌓입니다.</span></header>
     <div class="split">
@@ -593,6 +635,7 @@ function renderCut() {
             ? `<button class="btn primary" data-act="draft-run"${drafting ? ' disabled' : ''}>요청대로 고쳐 새 버전 만들기</button><button class="btn" data-act="draft-fresh"${drafting ? ' disabled' : ''}>처음부터 다시 쓰기</button>`
             : `<button class="btn primary" data-act="draft-fresh"${drafting ? ' disabled' : ''}>프롬프트 생성</button>`}
         </div>
+        ${convLine}
         ${draftNote}
       </div>
     </div>${draftPanel}</section></div>`);
@@ -703,9 +746,15 @@ function renderCut() {
         ${rows ? `<dl class="kv">${rows}</dl>` : '<p class="dim">콘티 항목이 비어 있습니다.</p>'}${summary}</div>`;
     }).join('');
     materials = `<div class="cols">${shots}</div>
-      <p class="dim">등장 캐릭터: ${m.characters.length ? m.characters.map((x) => esc(x.character_id)).join(', ') : '등록된 레퍼런스 없음'} · ${fmtTime(m.fetched_at)}에 가져옴. master-keyframe에는 시나리오 원문을 주는 API가 없어 컷 요약만 보여 줍니다.</p>`;
+      <p class="dim">씬의 캐릭터: ${m.characters.length ? m.characters.map((x) => esc(x.name || x.character_id)).join(', ') : '등록된 레퍼런스 없음'} · ${fmtTime(m.fetched_at)}에 가져옴.</p>`;
   }
-  put('cut-materials', `<div class="page"><section class="panel" aria-label="컷 자료"><header><h2>컷 자료</h2><span class="muted small">master-keyframe에서 읽어 온 내용</span></header>${materials}</section></div>`);
+  // 이번 생성이 담는 컷의 시나리오 원문. 씬 보드의 "시나리오"에서 넣거나 환경설정의 시나리오 폴더에서 읽는다.
+  const sc = c.scenario;
+  const scenarioHtml = sc?.sections?.length
+    ? sc.sections.map((s) => `<div class="sub"><div class="row"><h3>시나리오 [CUT #${s.number}]${s.label ? ` ${esc(s.label)}` : ''}</h3><span class="dim">${esc(sc.source === 'scene' ? '씬에 직접 넣은 시나리오' : sc.file)}${s.number !== s.cut ? ` · C${String(s.cut).padStart(2, '0')}에 맞는 부분이 없어 가까운 컷을 보여 줌` : ''}</span></div>
+        <p class="small" style="white-space:pre-wrap">${esc(s.text)}</p></div>`).join('')
+    : `<p class="dim">이 씬의 시나리오가 없습니다. <a href="#/scene/${enc(c.scene)}">씬 보드</a>의 "시나리오 넣기"나 <a href="#/settings">환경설정</a>의 시나리오 폴더로 넣으면 프롬프트를 만들 때 함께 읽힙니다.</p>`;
+  put('cut-materials', `<div class="page"><section class="panel" aria-label="컷 자료"><header><h2>컷 자료</h2><span class="muted small">시나리오와 master-keyframe에서 읽어 온 콘티</span></header>${scenarioHtml}${materials}</section></div>`);
 }
 
 async function openGenerate(force = false) {
@@ -880,6 +929,8 @@ function renderSettings() {
     <div class="cols">
       <div class="field"><label for="mk-url">master-keyframe 주소</label><input type="url" id="mk-url" data-change="setting" data-key="mk_url" value="${esc(st.mk_url)}" placeholder="http://서버주소:5173">${line(conn.master_keyframe)}</div>
       <div class="field"><label for="d3d-url">depth-your-3d 주소</label><input type="url" id="d3d-url" data-change="setting" data-key="d3d_url" value="${esc(st.d3d_url)}" placeholder="http://서버주소:8003">${line(conn.depth_your_3d)}</div>
+      <div class="field"><label for="scenario-dir">시나리오 폴더 (씬별 .txt, 선택)</label><input type="text" id="scenario-dir" data-change="setting" data-key="scenario_dir" value="${esc(st.scenario_dir || '')}" placeholder="예: H:\\BRS\\docs\\시나리오\\씬별">
+        <p class="small dim">master-keyframe의 assets\\scenarios\\scenes와 같은 형식(S002_공연장_외곽_N.txt). 씬 보드에서 씬별로 넣은 시나리오가 먼저입니다.</p></div>
       <div class="field"><label for="work-dir">작업 폴더 (기록과 영상이 쌓이는 곳)</label><input type="text" id="work-dir" data-change="setting" data-key="work_dir" value="${esc(st.work_dir)}" placeholder="${esc(conn.work_dir.path)}">${line({ ok: conn.work_dir.ok, message: `${conn.work_dir.path} · ${conn.work_dir.message}` })}</div>
     </div></section></div>`);
 }
@@ -961,6 +1012,17 @@ const actions = {
     if (data) { dialog.close(); applyCut(data); }
   },
   'dialog-close': () => dialog.close(),
+  'scenario-open': () => openScenario(),
+  'scenario-save': async () => {
+    const code = state.data.code;
+    const text = document.getElementById('scenario-text')?.value || '';
+    if (!text.trim()) { toast('시나리오 내용이 비어 있습니다.', true); return; }
+    if (await run(() => api('PUT', `/api/scenes/${enc(code)}/scenario`, { text }), `${code} 시나리오를 넣었습니다`)) { dialog.close(); await refresh(); }
+  },
+  'scenario-clear': async () => {
+    const code = state.data.code;
+    if (await run(() => api('DELETE', `/api/scenes/${enc(code)}/scenario`), '직접 넣은 시나리오를 지웠습니다')) { dialog.close(); await refresh(); }
+  },
   'shot-remove': async (el) => applyCut(await run(() => api('PUT', cutPath('/shots'), { remove: el.dataset.label }), `샷 ${el.dataset.label}을 이 구성에서 지웠습니다. 다시 쓰려면 "샷 붙이기"에서 고릅니다`)),
   prep: async (el) => applyCut(await run(() => api('POST', cutPath('/prep'), { operation: el.dataset.op, input_id: el.dataset.id }), '전처리를 시작했습니다')),
   'input-remove': async (el) => applyCut(await run(() => api('DELETE', cutPath(`/inputs/${el.dataset.id}`)), '입력을 지웠습니다')),
@@ -1016,15 +1078,22 @@ async function startDraft(fresh) {
   const c = state.data.cut;
   if (!fresh && !ui.instruction.trim()) { toast('무엇을 고칠지 수정 요청에 적어 주세요.', true); document.getElementById('instruction')?.focus(); return; }
   const base = fresh ? {} : ui.baseTake ? { base_take: ui.baseTake } : { base_version: currentDraft(c, ui)?.version };
-  const data = await run(() => api('POST', cutPath('/drafts/run'), { instruction: ui.instruction, seconds: Number(ui.seconds) || null, fresh, ...base }));
+  const data = await run(() => api('POST', cutPath('/drafts/run'), { instruction: ui.instruction, seconds: Number(ui.seconds) || null, fresh, new_conversation: !!ui.newConversation, ...base }));
   if (!data) return;
-  Object.assign(ui, { instruction: '', baseTake: null, version: null, editing: false });
+  Object.assign(ui, { instruction: '', baseTake: null, version: null, editing: false, newConversation: false });
   applyCut(data);
 }
 
 const changes = {
   mode: async (el) => applyCut(await run(() => api('PUT', cutPath('/mode'), { mode: el.value }))),
   resolution: (el) => { cutUi().resolution = el.value; ensureEstimate(); },
+  newconv: (el) => { cutUi().newConversation = el.checked; },
+  'scenario-file': async (el) => {
+    const file = el.files?.[0];
+    if (!file) return;
+    const box = document.getElementById('scenario-text');
+    if (box) box.value = await file.text();
+  },
   use: async (el) => applyCut(await run(() => api('PATCH', cutPath(`/inputs/${el.dataset.id}`), { use: el.checked }))),
   log: (el) => { state.ui.log[el.dataset.key] = el.value; loadLog(false); },
   setting: async (el) => {

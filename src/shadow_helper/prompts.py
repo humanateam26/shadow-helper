@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 ANCHOR_KINDS = ("anchor", "anchor_upscaled", "anchor_clean")
-IMAGE_KINDS = ANCHOR_KINDS + ("sheet", "background")
+IMAGE_KINDS = ANCHOR_KINDS + ("sheet", "background", "prop")
 VIDEO_KINDS = ("blockout", "previz")
 
 KIND_LABEL = {
@@ -19,6 +19,7 @@ KIND_LABEL = {
     "blockout": "블록아웃",
     "sheet": "캐릭터 시트",
     "background": "배경 레퍼런스",
+    "prop": "소품 레퍼런스",
 }
 
 
@@ -39,8 +40,9 @@ def ordered_refs(data: dict[str, Any], mode: str | None = None) -> list[dict[str
     """생성에 쓰는 레퍼런스를 업로드 순서대로 돌려준다.
 
     스킬이 정한 순서를 따른다. Morphic은 종류별로 준 순서대로 @Image1, @Video1 번호를 매긴다.
-      v2v: 앵커(샷 순서) → 캐릭터 시트 → 배경, 영상은 블록아웃
-      i2v: 캐릭터 시트 → 배경 → 앵커(샷 순서)
+      v2v: 앵커(샷 순서) → 캐릭터 시트 → 배경 → 소품, 영상은 블록아웃
+      i2v: 캐릭터 시트 → 배경 → 소품 → 앵커(샷 순서)
+    소품은 스킬이 정한 순서에 없어서, 같은 "보조 레퍼런스"인 배경 바로 뒤에 둔다.
     """
     mode = mode or infer_mode(data)
     off = excluded_shots(data)
@@ -52,7 +54,8 @@ def ordered_refs(data: dict[str, Any], mode: str | None = None) -> list[dict[str
     anchors = sorted((i for i in usable if i["kind"] in ANCHOR_KINDS), key=by_shot)
     sheets = [i for i in usable if i["kind"] == "sheet"]
     backgrounds = [i for i in usable if i["kind"] == "background"]
-    images = anchors + sheets + backgrounds if mode == "v2v" else sheets + backgrounds + anchors
+    props = [i for i in usable if i["kind"] == "prop"]
+    images = anchors + sheets + backgrounds + props if mode == "v2v" else sheets + backgrounds + props + anchors
     videos = sorted((i for i in usable if i["kind"] in VIDEO_KINDS), key=by_shot) if mode == "v2v" else []
 
     refs = []
@@ -88,6 +91,32 @@ CONTI_FIELDS = [
 ]
 
 
+def scenario_lines(scenario: dict[str, Any] | None, *, full: bool) -> list[str]:
+    """요청문의 시나리오 절. full이면 씬 전체 원문(씬 대화를 새로 시작할 때), 아니면 이번 컷 부분만(이어 갈 때)."""
+    if not scenario:
+        return []
+    sections = scenario.get("sections") or []
+    marks = ", ".join(f"[CUT #{s['number']}]" + (f" {s['label']}" if s.get("label") else "") for s in sections)
+    if full or not sections:
+        return [
+            "",
+            f"## 씬 시나리오 (원문 전체 · {scenario.get('file') or ''})".replace(" · )", ")"),
+            f"이 씬 전체의 원문이다. 이번 생성은 {marks} 부분이다. 앞뒤 컷은 흐름과 인물 상태를 잇는 데만 쓴다." if marks else "이 씬 전체의 원문이다.",
+            "대사·내레이션은 원문 그대로 쓴다.",
+            "```text",
+            str(scenario.get("text") or "").strip(),
+            "```",
+        ]
+    return [
+        "",
+        f"## 이번 컷 시나리오 (원문 · {marks})",
+        "앞서 읽은 씬 시나리오 가운데 이번 생성이 담는 부분이다. 대사·내레이션은 원문 그대로 쓴다.",
+        "```text",
+        "\n\n".join(str(s.get("text") or "").strip() for s in sections),
+        "```",
+    ]
+
+
 def build_request(
     data: dict[str, Any],
     *,
@@ -98,6 +127,8 @@ def build_request(
     cut_dir: Path,
     instruction: str = "",
     base_prompt: str = "",
+    scenario: dict[str, Any] | None = None,
+    scenario_full: bool = True,
 ) -> str:
     lines = [
         f"너는 지금 `{skill}` 스킬을 실행한다. 현재 작업 폴더의 SKILL.md를 처음부터 끝까지 읽고,",
@@ -110,6 +141,7 @@ def build_request(
     ]
     if data.get("runtime_seconds"):
         lines.append(f"- 콘티 길이: {data['runtime_seconds']}초")
+    lines += scenario_lines(scenario, full=scenario_full)
 
     materials = data.get("materials") or {}
     # 작업자가 짠 샷 구성. 순서가 곧 영상 안의 순서이고, 뺀 샷은 넣지 않는다.
@@ -131,14 +163,28 @@ def build_request(
             if shot.get("note"):
                 parts.append(f"작업자 메모: {shot['note']}")
             lines.append(head + (": " + " / ".join(parts) if parts else ""))
-            summary = shot.get("summary") or {}
+            if shot.get("characters"):
+                names = {c["character_id"]: c.get("name") for c in materials.get("characters") or []}
+                cast = [f"{names[c]} ({c})" if names.get(c) else c for c in shot["characters"]]
+                lines.append(f"  - 화면에 나오는 캐릭터: {', '.join(cast)}")
+            # 샷 관찰 요약은 시나리오가 없을 때만 쓴다. 시나리오 원문이 있으면 같은 내용을 더 정확히 담고 있다.
+            summary = {} if scenario else shot.get("summary") or {}
             for key, label in (("target_summary", "이 컷의 내용"), ("source_summary", "극적 맥락"), ("continuity_before", "앞 상황"), ("continuity_after", "뒤 상황")):
                 if summary.get(key):
                     lines.append(f"  - {label}: {summary[key]}")
+    # 씬에 연결된 캐릭터는 엑스트라까지 수십 명일 수 있다. 작업자가 시트를 켠 캐릭터가 있으면 그 캐릭터만 적고,
+    # ID(CHAR_C190A6786E83)만으로는 누구인지 알 수 없으니 master-keyframe의 별칭을 같이 적는다.
     characters = materials.get("characters") or []
-    if characters:
-        names = ", ".join(c["character_id"] for c in characters)
-        lines += ["", f"## 등장 캐릭터 (master-keyframe 레퍼런스 기준)", f"- {names}"]
+    used = {i.get("character_id") for i in data["inputs"] if i["kind"] == "sheet" and i.get("use")}
+    listed = [c for c in characters if c["character_id"] in used] or characters
+    seen: list[str] = []
+    for character in listed:
+        name = f"{character['name']} ({character['character_id']})" if character.get("name") else character["character_id"]
+        if name not in seen:
+            seen.append(name)
+    if seen:
+        title = "## 등장 캐릭터 (시트를 쓰는 캐릭터)" if used else "## 씬의 캐릭터 (master-keyframe 레퍼런스 기준, 이 컷에 다 나오는 것은 아님)"
+        lines += ["", title, *[f"- {name}" for name in seen]]
 
     lines += ["", "## 에셋과 업로드 순서", "아래 번호를 그대로 쓴다. 이미지 파일은 직접 열어 구도·인물 위치·화풍을 확인하라."]
     if not refs:
@@ -150,6 +196,10 @@ def build_request(
             detail.append(f"샷 {item['shot']}")
         if item.get("character_id"):
             detail.append(f"캐릭터 {item['character_id']}")
+        if item["kind"] in ("prop", "background") and item.get("description"):
+            # master-keyframe에 등록된 소품·배경의 설명. 그림만으로 알기 어려운 재질·구조를 적어 둔 것이다.
+            owner = f" (지니는 인물 {item['owner_character_id']}{', ' + item['attach_point'] if item.get('attach_point') else ''})" if item.get("owner_character_id") else ""
+            detail.append(f"설명{owner}: {item['description']}")
         meta = item.get("meta") or {}
         if meta.get("width") and meta.get("height"):
             detail.append(f"{meta['width']}×{meta['height']}")
@@ -173,6 +223,7 @@ def build_request(
     if instruction.strip():
         lines += ["", "## 요청" if base_prompt.strip() else "## 추가 지시", instruction.strip()]
 
+    lines += ["", *LENGTH_RULES]
     lines += [
         "",
         "## 출력",
@@ -180,6 +231,36 @@ def build_request(
         "두 프롬프트는 각각 ```text 코드 블록에 넣는다. 그 밖의 설명·인사말·체크리스트는 쓰지 않는다.",
     ]
     return "\n".join(lines)
+
+
+# 스킬의 분량 규칙(멀티컷 400–900단어)과 연기 시스템의 목표(인물당 150–220단어)는 인물·샷이 많으면 함께 지킬 수 없다.
+# Codex는 전체 상한을 지키느라 연기를 3명 합쳐 132단어로 줄였고(샷 8개, 2026-11-24 S02 C02), Claude Code는 상한을 넘겨
+# 연기를 살렸다(1,586단어). 작업자는 구체적인 연기를 원하므로 연기를 앞에 두고, 줄일 곳과 새 상한을 정해 준다.
+# 스킬 사본(skills/)은 claude.ai 플러그인 스킬과 같게 두려고 여기서 정한다.
+LENGTH_RULES = [
+    "## 분량 (스킬의 분량 규칙보다 이 절이 우선한다)",
+    "- 연기 묘사가 분량 상한보다 먼저다. 화면에 나오는 주요 인물마다 Acting 문단을 연기 시스템의 목표 길이(영어 150~220단어)로 채운다."
+    " 단역·군중·운전자 같은 보조 인물은 2~4문장이면 된다.",
+    "- 분량이 넘치면 Acting을 줄이지 말고 Timeline의 카메라·초점 설명과 Look 블록을 줄인다."
+    " 콘티의 초점 항목(심도, 포커스 면, 포커스 전환, 포커스 의도)은 그 샷의 카메라 설명 안에 한 구절로만 녹인다.",
+    "- 전체 상한: 멀티컷 1,600단어, 싱글컷 1,000단어.",
+]
+
+RESUME_HEAD = (
+    "이 대화에서 앞서 읽은 스킬 지침(SKILL.md와 references) 그대로 다음 컷의 프롬프트를 작성한다. "
+    "스킬 문서는 다시 열지 말고, 아래 목록의 이번 컷 이미지 파일만 열어 확인하라. "
+    "앞 컷의 인물·동작·@image 번호와 섞지 말 것(번호는 아래 목록을 따른다). 앞 컷에서 이어지는 인물의 상태만 이어받는다.\n"
+    "사용자에게 질문하지 말 것. 빠진 정보는 스킬 지침대로 채우고 '가정' 줄에 적는다."
+)
+
+
+def resume_request(request: str) -> str:
+    """씬 대화를 이어 갈 때의 요청문: 스킬을 읽으라는 첫 단락을 '앞서 읽은 지침대로'로 바꾸고 컷 내용은 그대로 둔다.
+
+    2026-11-24 측정(S02): 스킬 문서와 앵커를 매번 다시 여는 왕복이 빠져 Claude Code 204→136초, Codex 114→78초.
+    """
+    start = request.find("## 컷")
+    return RESUME_HEAD + "\n\n" + (request[start:] if start >= 0 else request)
 
 
 _FENCE = re.compile(r"```[a-zA-Z]*\n(.*?)```", re.S)

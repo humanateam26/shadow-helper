@@ -63,8 +63,44 @@ SCENES = {
             (5, "둘이 마주 본다", 7.0, ["A", "B"]),
         ],
     },
+    # 작업자가 master-keyframe에서 직접 추가한 샷(EX-n)과 샷 단위 의상 범위가 있는 씬.
+    "S20": {"title": "대기실", "cuts": [(1, "무대 의상으로 갈아입는다", 9.0, ["A", "B", "+M5E7DAC"]), (2, "문을 연다", 4.0, ["A"])]},
 }
-CHARACTERS = {"S12": ["MANAGER", "SORA"], "S17": ["MINA", "JIHO"]}
+CHARACTERS = {"S12": ["MANAGER", "SORA"], "S17": ["MINA", "JIHO"], "S20": ["MINA", "SORA"]}
+# master-keyframe의 캐릭터 별칭(specs.aliases). 실서버의 ID는 CHAR_C190A6786E83처럼 읽을 수 없는 값이 많다.
+ALIASES = {"MANAGER": "매니저", "SORA": "소라", "MINA": "미나", "JIHO": "지호"}
+# 씬에 등록된 소품·배경 레퍼런스(실서버와 같은 모양). 범위는 master-keyframe이 정한 적용 구간이다.
+EXTRAS = {
+    "S20": {
+        "props": [
+            {
+                "relative_path": "보석함.png", "sha256": "0" * 64, "prop_id": "JEWELRY_BOX", "label": "보석함",
+                "description": "A small ivory jewelry case with a gold clasp.", "owner_character_id": None, "attach_point": None,
+                "ranges": [{"start_cut": 1, "start_variation": "B", "end_cut": 1, "end_variation": "B"}],
+            }
+        ],
+        "backgrounds": [
+            {
+                "relative_path": "대기실.png", "sha256": "0" * 64, "background_id": "WAITING_ROOM", "label": "대기실",
+                "description": "A makeup dressing room with pale gray walls.", "mode": "REPLACE",
+                "ranges": [{"start_cut": 2, "start_variation": None, "end_cut": 2, "end_variation": None}],
+            }
+        ],
+    }
+}
+# 샷에 나오는 캐릭터. 적지 않은 샷은 씬의 캐릭터가 모두 나온다.
+CAST = {"S20-C01-A": ["MINA"], "S20-C01-B": ["MINA"], "S20-C01-M5E7DAC": ["MINA"], "S20-C02-A": ["SORA"]}
+
+
+def cast_of(variation_id: str) -> list[str]:
+    return CAST.get(variation_id, CHARACTERS.get(variation_id.split("-")[0], []))
+# 컷 범위: 그 범위에서 캐릭터의 시트를 바꾸는 규칙(의상 교체). 경계는 샷까지 내려갈 수 있다.
+CUT_RANGES = {
+    # 씬 전체에 범위를 건 경우: 그 시트가 범위 규칙으로 정해져 처음부터 켜진다.
+    "S12": [{"character_id": n, "relative_path": f"ch/{n}.png", "start_cut": 1, "end_cut": None} for n in CHARACTERS["S12"]],
+    "S17": [{"character_id": n, "relative_path": f"ch/{n}.png", "start_cut": 1, "end_cut": None} for n in CHARACTERS["S17"]],
+    "S20": [{"character_id": "MINA", "relative_path": "ch/MINA_stage.png", "start_cut": 1, "start_variation": "B", "end_cut": None}],
+}
 
 
 def _variation_id(scene: str, cut: int, label: str) -> str:
@@ -92,12 +128,14 @@ def mk_transport() -> httpx.MockTransport:
             "created_at": "2026-11-20T10:00:00+09:00",
         }
 
-    def variation(scene: str, cut: int, label: str, seconds: float) -> dict[str, Any]:
+    def variation(scene: str, cut: int, label: str, seconds: float, manual_count: int = 0) -> dict[str, Any]:
+        # 수동으로 추가한 샷은 "+M..."로 적는다. label이 없고, display_code는 컷 안 순서로 매긴 EX-n이다(실서버와 같다).
+        manual = label.startswith("+")
         return {
-            "id": _variation_id(scene, cut, label),
-            "display_code": f"{cut}{label}",
-            "label": label,
-            "origin": "CONTI",
+            "id": _variation_id(scene, cut, label[1:] if manual else label),
+            "display_code": f"{scene}-C{cut:02d}-EX-{manual_count}" if manual else _variation_id(scene, cut, label),
+            "label": None if manual else label,
+            "origin": "MANUAL" if manual else "CONTI",
             "runtime_seconds": seconds,
             "camera_position": "눈높이, 정면 약간 왼쪽",
             "lens": "50mm",
@@ -126,6 +164,10 @@ def mk_transport() -> httpx.MockTransport:
             cuts = []
             for number, title, seconds, labels in scene["cuts"]:
                 each = round(seconds / len(labels), 2)
+                variations = []
+                for label in labels:
+                    manual_count = sum(1 for done in variations if done["origin"] == "MANUAL") + 1
+                    variations.append(variation(parts[3], number, label, each, manual_count))
                 cuts.append(
                     {
                         "number": number,
@@ -134,7 +176,7 @@ def mk_transport() -> httpx.MockTransport:
                         "has_conti_changes": False,
                         "removed_from_conti": False,
                         "view_order": None,
-                        "variations": [variation(parts[3], number, label, each) for label in labels],
+                        "variations": variations,
                     }
                 )
             return httpx.Response(200, json={"code": parts[3], "title": scene["title"], "cuts": cuts})
@@ -161,6 +203,8 @@ def mk_transport() -> httpx.MockTransport:
                     "observation": {
                         "cut_context": {"target_summary": "인물이 창가에서 돌아보며 놀란다.", "continuity_before": "복도에서 소리를 듣는다.", "continuity_after": "상대에게 다가간다."},
                         "dramatic_context": {"source_summary": "오래 기다린 사람이 나타난 순간."},
+                        # 화면 속 인물(P1…) → 캐릭터 ID. 실서버의 확정된 샷 관찰과 같은 모양.
+                        "bindings": {f"P{n + 1}": c for n, c in enumerate(cast_of(parts[3]))},
                     },
                 },
                 "history": [],
@@ -176,12 +220,33 @@ def mk_transport() -> httpx.MockTransport:
             png = make_png(1280, 548, TONES[index], 0.2 + (index % 5) * 0.12)
             return httpx.Response(200, content=png, headers={"content-type": "image/png"})
         if parts[:3] == ["api", "v1", "scenes"] and parts[-1] == "references":
-            names = CHARACTERS.get(parts[3], [])
+            code = parts[3]
+            names = CHARACTERS.get(code, [])
             snapshot = {
+                "specs": [{"character_id": n, "aliases": [ALIASES[n]] if n in ALIASES else [], "override": None} for n in names],
                 "bindings": [{"character_id": n, "status": "RESOLVED", "relative_path": f"ch/{n}.png"} for n in names],
-                "cut_ranges": [{"character_id": n, "relative_path": f"ch/{n}.png", "start_cut": 1} for n in names],
+                # 범위를 등록하지 않은 씬은 실서버처럼 cut_ranges 키 자체가 없다.
+                **({"cut_ranges": CUT_RANGES[code]} if code in CUT_RANGES else {}),
+                **EXTRAS.get(code, {}),
             }
-            return httpx.Response(200, json={"cut_numbers": [], "current": {"id": 1, "version": 1, "snapshot": snapshot}, "variations": []})
+            cards = []
+            for number, _title, _seconds, labels in SCENES.get(code, {}).get("cuts", []):
+                manual = 0
+                for label in labels:
+                    manual += label.startswith("+")
+                    variation_id = _variation_id(code, number, label.lstrip("+"))
+                    cards.append(
+                        {
+                            "cut_number": number,
+                            "label": None if label.startswith("+") else label,
+                            "id": variation_id,
+                            "display_code": f"{code}-C{number:02d}-EX-{manual}" if label.startswith("+") else variation_id,
+                            "origin": "MANUAL" if label.startswith("+") else "CONTI",
+                            "bound": variation_id if label.startswith("+") else label,
+                        }
+                    )
+            cut_numbers = [c[0] for c in SCENES.get(code, {}).get("cuts", [])]
+            return httpx.Response(200, json={"cut_numbers": cut_numbers, "current": {"id": 1, "version": 1, "snapshot": snapshot}, "variations": cards})
         if parts[:3] == ["api", "v1", "scenes"] and parts[-2:] == ["references", "file"]:
             return httpx.Response(200, content=make_png(768, 768, (58, 61, 66), 0.44), headers={"content-type": "image/png"})
         return httpx.Response(404, json={"detail": "Not Found"})
@@ -391,8 +456,11 @@ Overall requirements: Keep the 21:9 ultra-wide composition throughout. No subtit
 """
 
 
-def demo_cli_runner(cli: str, prompt: str, **_: Any) -> clis.RunResult:
-    """데모 모드에서 CLI 대신 쓰는 것. 요청문을 보고 형식만 맞춘 예시를 돌려준다."""
+def demo_cli_runner(cli: str, prompt: str, *, session: str | None = None, **_: Any) -> clis.RunResult:
+    """데모 모드에서 CLI 대신 쓰는 것. 요청문을 보고 형식만 맞춘 예시를 돌려준다.
+
+    씬 대화도 흉내 낸다: 이어 가면 받은 대화 ID를, 새로 시작하면 새 ID를 돌려준다.
+    """
     time.sleep(1.2)
     revised = "## 수정 작업" in prompt
     seconds = 8
@@ -407,4 +475,6 @@ def demo_cli_runner(cli: str, prompt: str, **_: Any) -> clis.RunResult:
         hand="Her hand snaps up to her chest on the beat, then settles." if revised else "Her hand rises slowly to her chest.",
         hand_ko="손은 박자에 맞춰 빠르게 올린 뒤 멈춤." if revised else "손은 천천히 가슴으로 올림.",
     )
-    return clis.RunResult(text=text, elapsed_s=1.2, command=[cli, "(demo)"])
+    return clis.RunResult(
+        text=text, elapsed_s=1.2, command=[cli, "(demo)"], session=session or f"demo-{uuid.uuid4().hex[:8]}", context_tokens=45_000
+    )

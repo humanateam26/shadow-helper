@@ -32,6 +32,8 @@ DEFAULTS: dict[str, Any] = {
     "mk_url": "",
     "d3d_url": "",
     "work_dir": "",
+    # 씬별 시나리오 텍스트가 있는 폴더(master-keyframe의 assets/scenarios/scenes와 같은 형식). 씬에 직접 넣은 시나리오가 우선한다.
+    "scenario_dir": "",
     "default_resolution": "720p",
     "daily_credit_limit": 0,  # 0이면 한도 없음
 }
@@ -135,6 +137,8 @@ class Settings:
                     data[key] = number
                 elif key in ("mk_url", "d3d_url", "morphic_client_id_url"):
                     data[key] = str(value).strip().rstrip("/")
+                elif key == "scenario_dir":
+                    data[key] = str(value).strip().strip('"')
                 else:
                     data[key] = str(value).strip()
 

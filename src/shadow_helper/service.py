@@ -17,7 +17,7 @@ from urllib.parse import quote
 
 import httpx
 
-from . import clis, d3d, media, mk, morphic, paths, pricing, prompts, structure
+from . import clis, d3d, media, mk, morphic, paths, pricing, prompts, scenario, structure
 from .settings import EFFORTS, Settings
 from .store import RUNNING, Store, cut_label, cut_number, now_iso, summarize
 
@@ -189,6 +189,7 @@ class Service:
         numbers = sorted({int(c["number"]) for c in remote_cuts} | set(records))
         by_number = {int(c["number"]): c for c in remote_cuts}
         covered, whole = structure.scene_coverage(list(records.values()))
+        known = self._known_variations(records.values())
         cuts = []
         for number in numbers:
             record = records.get(number) or self.store.load(scene, number)
@@ -200,7 +201,7 @@ class Service:
                 summary["runtime_seconds"] = summary["runtime_seconds"] or remote.get("runtime_seconds")
                 summary["shot_count"] = len(remote.get("variations", []))
                 summary["removed_from_conti"] = bool(remote.get("removed_from_conti"))
-                labels = [self._shot_label(v) for v in self._ordered_variations(remote)]
+                labels = self._remote_labels(number, self._ordered_variations(remote), known)
             else:
                 labels = [structure.origin_of(record, s)[1] for s in record["shots"] if structure.is_own(record, s)]
             # 샷마다 어느 테이크로 채택됐는지. 다른 컷의 작업에 묶여 채택된 샷도 여기서 보인다.
@@ -221,11 +222,39 @@ class Service:
         counts: dict[str, int] = {}
         for item in cuts:
             counts[item["group"]] = counts.get(item["group"], 0) + 1
-        return {"scene": scene, "title": title, "cuts": cuts, "counts": counts, "master_keyframe": source}
+        return {"scene": scene, "title": title, "cuts": cuts, "counts": counts, "master_keyframe": source, "scenario": self.scene_scenario(scene)}
 
     @staticmethod
-    def _shot_label(variation: dict[str, Any]) -> str:
-        return str(variation.get("label") or variation.get("display_code") or variation["id"])
+    def _known_variations(records: Any) -> dict[str, structure.Key]:
+        """이 PC 기록에 이미 들어온 master-keyframe 샷: variation id → (원래 컷, 이 앱에서 쓰는 이름)."""
+        known: dict[str, structure.Key] = {}
+        for record in records:
+            for shot in record.get("shots") or []:
+                variation_id = (shot.get("origin") or {}).get("variation_id") or (shot.get("variation_id") if structure.is_own(record, shot) else None)
+                if variation_id:
+                    known.setdefault(variation_id, structure.origin_of(record, shot))
+        return known
+
+    @staticmethod
+    def _remote_labels(number: int, variations: list[dict[str, Any]], known: dict[str, structure.Key]) -> list[str]:
+        """master-keyframe 샷마다 이 앱에서 쓸 이름.
+
+        한 번 기록에 들어온 샷은 그때 정한 이름을 계속 쓴다. 입력·테이크·채택이 이 이름으로 묶여 있고,
+        수동 샷의 EX-n은 master-keyframe에서 다른 수동 샷을 끼우거나 지우면 바뀌기 때문이다.
+        새 샷의 이름이 이미 쓰는 이름과 겹치면(번호가 밀린 경우) variation id 끝부분을 이름으로 쓴다.
+        """
+        taken = {label for cut, label in known.values() if cut == number}
+        labels: list[str] = []
+        for variation in variations:
+            hit = known.get(variation["id"])
+            if hit and hit[0] == number:
+                labels.append(hit[1])
+                continue
+            label = mk.shot_label(variation)
+            if label in taken or label in labels:
+                label = mk.id_tail(variation)
+            labels.append(label)
+        return labels
 
     @staticmethod
     def _ordered_variations(remote: dict[str, Any]) -> list[dict[str, Any]]:
@@ -253,13 +282,14 @@ class Service:
             except (mk.MkError, ServiceError):
                 remote_cuts = []
         by_number = {int(c["number"]): c for c in remote_cuts}
+        known = self._known_variations(records.values())
         cuts = []
         for number in sorted(set(by_number) | set(records)):
             record, remote = records.get(number), by_number.get(number)
             shots = []
             if remote:
-                for variation in self._ordered_variations(remote):
-                    label = self._shot_label(variation)
+                variations = self._ordered_variations(remote)
+                for variation, label in zip(variations, self._remote_labels(number, variations, known)):
                     own = next((s for s in record["shots"] if structure.is_own(record, s) and structure.origin_of(record, s)[1] == label), None) if record else None
                     local = self._shot_thumb(record, own["label"]) if own else None
                     shots.append(
@@ -288,7 +318,9 @@ class Service:
         except mk.MkError as error:
             raise ServiceError(str(error), 502) from error
         remote = next((c for c in (detail or {}).get("cuts", []) if int(c["number"]) == number), None)
-        variation = next((v for v in (remote or {}).get("variations", []) if self._shot_label(v) == label), None)
+        variations = self._ordered_variations(remote or {})
+        labels = self._remote_labels(number, variations, self._known_variations(self.store.list_cuts(scene)))
+        variation = next((v for v, name in zip(variations, labels) if name == label), None)
         if variation is None:
             raise ServiceError(f"master-keyframe에 {scene} {cut_label(number)} 샷 {label}이 없습니다.", 404)
         client = self._mk()
@@ -301,14 +333,21 @@ class Service:
             cached = next(iter(folder.glob(f"{stem}.*")), None) if folder.is_dir() else None
             if cached:
                 return cached
-            content, media_type = await client.artifact_preview(artifact_id)
+            content, media_type = await client.artifact_content(artifact_id)
         except mk.MkError as error:
             raise ServiceError(str(error), 502) from error
         finally:
             await client.aclose()
         folder.mkdir(parents=True, exist_ok=True)
+        original = folder / f"{stem}.original{media.EXT_FOR_TYPE.get(media_type, '.png')}"
+        original.write_bytes(content)
+        small = folder / f"{stem}.jpg"
+        if await asyncio.to_thread(media.shrink_image, original, small):
+            original.unlink(missing_ok=True)
+            return small
+        # ffmpeg가 없으면 원본을 그대로 쓴다.
         target = folder / f"{stem}{media.EXT_FOR_TYPE.get(media_type, '.png')}"
-        target.write_bytes(content)
+        original.replace(target)
         return target
 
     def _thumb_url(self, record: dict[str, Any], summary: dict[str, Any]) -> str | None:
@@ -319,7 +358,23 @@ class Service:
         return _file_url(record["scene"], record["label"], item["file"]) if item and item.get("file") else None
 
     def _default_seconds(self, record: dict[str, Any]) -> int:
-        length = record.get("runtime_seconds")
+        """처음 잡는 생성 길이: 이번에 생성할 샷들의 콘티 길이 합. 콘티에 길이가 없는 샷(수동 샷 등)은 그 샷의 원본 영상 길이를 쓴다.
+
+        실서버의 컷은 컷 길이(runtime_seconds)가 비어 있는 경우가 많고 샷마다 길이가 있다(2026-11-24 확인).
+        """
+        length = 0.0
+        for shot in record.get("shots") or []:
+            if shot.get("use") is False:
+                continue
+            seconds = shot.get("runtime_seconds")
+            if not seconds:
+                videos = [
+                    i for i in record["inputs"]
+                    if i.get("shot") == shot["label"] and i["kind"] in prompts.VIDEO_KINDS and (i.get("meta") or {}).get("duration")
+                ]
+                seconds = videos[-1]["meta"]["duration"] if videos else 0
+            length += float(seconds or 0)
+        length = length or record.get("runtime_seconds")
         if not length:
             videos = [i for i in record["inputs"] if i["kind"] in prompts.VIDEO_KINDS and (i.get("meta") or {}).get("duration")]
             length = videos[-1]["meta"]["duration"] if videos else 5
@@ -377,6 +432,9 @@ class Service:
                 "seconds_default": seconds,
                 "estimate": self._estimate(record, resolution, seconds),
                 "skill": self.settings.get("skills").get(mode, ""),
+                "conversation": self.conversation(scene, skill=self.settings.get("skills").get(mode, "")),
+                # 이번 생성이 담는 컷의 시나리오 부분(씬 전체 원문은 빼고). 없으면 None.
+                "scenario": {k: v for k, v in (self._scenario_for(record) or {}).items() if k != "text"} or None,
                 "activities": self.activities(scene, label)[:10],
                 "folder": str(self.store.cut_dir(scene, cut)),
                 "project": {
@@ -433,9 +491,9 @@ class Service:
             if remote is None:
                 raise ServiceError(f"master-keyframe의 {scene}에 컷 {number}이 없습니다.", 404)
             variations = self._ordered_variations(remote)
+            labels = self._remote_labels(number, variations, self._known_variations([*self.store.list_cuts(scene), existing]))
             shots = []
-            for index, variation in enumerate(variations):
-                label = self._shot_label(variation)
+            for index, (variation, label) in enumerate(zip(variations, labels)):
                 resources = await client.variation_resources(variation["id"])
                 artifact_id, level = mk.pick_anchor(resources)
                 shot = {key: variation.get(key) for key, _ in prompts.CONTI_FIELDS}
@@ -450,6 +508,8 @@ class Service:
                         "summary": await client.shot_observation(variation["id"]),
                     }
                 )
+                # 이 샷에 나오는 캐릭터(확정된 샷 관찰 기준). 없으면 빈 목록.
+                shot["characters"] = (shot["summary"] or {}).pop("characters", None) or []
                 shots.append(shot)
                 if artifact_id and f"mk:artifact:{artifact_id}" not in have:
                     content, media_type = await client.artifact_content(artifact_id)
@@ -481,11 +541,26 @@ class Service:
                         }
                     )
             characters: list[dict[str, Any]] = []
+            extras: list[dict[str, Any]] = []
             try:
-                characters = mk.characters_for_cut(await client.references(scene), number)
+                reference_payload = await client.references(scene)
+                characters = mk.characters_for_cut(reference_payload, number)
+                extras = mk.props_for_cut(reference_payload, number)
             except mk.MkError:
                 characters = []
-            for character in characters[:12]:
+            # i2v는 앵커샷과 함께 등장 캐릭터의 시트를 넣는 것이 기본이다. 샷 관찰로 누가 나오는지 알면
+            # 그 캐릭터의 시트만 켠다(의상 범위로 시트가 나뉘면 그 시트를 쓰는 샷에 나올 때만).
+            # 관찰이 하나도 없는 컷은 범위 규칙으로 정한 시트만 켜고 나머지는 작업자가 고른다.
+            cast = {label: set(shot["characters"]) for label, shot in zip(labels, shots)}
+            known_cast = any(cast.values())
+
+            def appears(character: dict[str, Any]) -> bool:
+                if not known_cast:
+                    return character["in_range"] is True
+                return any(character["character_id"] in cast.get(label, ()) for label in (character.get("shots") or labels))
+
+            # 캐릭터가 많은 씬(실서버에 12명 넘는 씬이 있다)도 전부 받는다. 빠지면 작업자가 알 길이 없다.
+            for character in characters:
                 ref = f"mk:ref:{character['relative_path']}"
                 if ref in have:
                     continue
@@ -493,16 +568,48 @@ class Service:
                     content, media_type = await client.reference_file(scene, character["relative_path"])
                 except mk.MkError:
                     continue
+                where = f" · 샷 {', '.join(character['shots'])}" if character.get("shots") else ""
                 downloads.append(
                     {
                         "kind": "sheet",
-                        "title": f"캐릭터 시트 {character['character_id']}",
+                        "title": f"캐릭터 시트 {character.get('name') or character['character_id']}{where}",
                         "character_id": character["character_id"],
                         "source_ref": ref,
                         "content": content,
                         "ext": media.EXT_FOR_TYPE.get(media_type, Path(character["relative_path"]).suffix or ".png"),
-                        # 컷 범위가 등록돼 있지 않으면 씬의 캐릭터가 전부 오므로, 쓸 것은 작업자가 고른다.
-                        "use": character["in_range"] is True,
+                        "use": appears(character),
+                    }
+                )
+            # 소품·배경: 씬에 등록된 것을 모두 받되 처음엔 꺼 둔다. master-keyframe 범위와 다르게 쓰일 수 있어서
+            # 켜는 것은 작업자가 정한다(2026-11-24). 범위가 이 컷을 덮으면 이름에 참고로만 적는다.
+            for extra in extras:
+                ref = f"mk:{extra['kind']}:{extra['relative_path']}"
+                if ref in have:
+                    continue
+                try:
+                    content, media_type = await client.reference_file(scene, extra["relative_path"], kind="prop" if extra["kind"] == "prop" else "bg")
+                except mk.MkError:
+                    continue
+                if extra["suggested_all"]:
+                    hint = " · master-keyframe: 이 컷 적용"
+                elif extra["suggested_shots"]:
+                    hint = f" · master-keyframe: 샷 {', '.join(extra['suggested_shots'])} 적용"
+                else:
+                    hint = ""
+                downloads.append(
+                    {
+                        "kind": extra["kind"],
+                        "title": f"{prompts.KIND_LABEL[extra['kind']]} {extra['label']}{hint}",
+                        "ref_id": extra["id"],
+                        "ref_label": extra["label"],
+                        "description": extra["description"],
+                        "owner_character_id": extra.get("owner_character_id"),
+                        "attach_point": extra.get("attach_point"),
+                        "suggested_shots": extra["suggested_shots"],
+                        "source_ref": ref,
+                        "content": content,
+                        "ext": media.EXT_FOR_TYPE.get(media_type, Path(extra["relative_path"]).suffix or ".png"),
+                        "use": False,
                     }
                 )
         except mk.MkError as error:
@@ -515,13 +622,16 @@ class Service:
             data["runtime_seconds"] = remote.get("runtime_seconds") or data.get("runtime_seconds")
             data["materials"] = {
                 "fetched_at": now_iso(),
-                "characters": [{"character_id": c["character_id"], "relative_path": c["relative_path"]} for c in characters],
+                "characters": [{"character_id": c["character_id"], "name": c.get("name"), "relative_path": c["relative_path"], "shots": c.get("shots")} for c in characters],
             }
             # master-keyframe의 구성은 출발점이다. 작업자가 바꾼 순서·제외·가져온 샷은 그대로 두고 콘티만 새로 고친다.
             dropped = [list(d) for d in data["dropped_shots"]]
             for shot in shots:
                 key = (number, shot["label"])
-                known = next((s for s in data["shots"] if structure.is_own(data, s) and structure.origin_of(data, s) == key), None)
+                own = [s for s in data["shots"] if structure.is_own(data, s)]
+                known = next((s for s in own if (s.get("origin") or {}).get("variation_id") == shot["variation_id"]), None) or next(
+                    (s for s in own if not (s.get("origin") or {}).get("variation_id") and structure.origin_of(data, s) == key), None
+                )
                 if known:
                     known.update({k: v for k, v in shot.items() if k != "label"})
                 elif [number, shot["label"]] not in dropped:
@@ -906,6 +1016,147 @@ class Service:
         self.store.mutate(scene, cut, apply)
         return saved
 
+    # 씬 대화 -------------------------------------------------------------------
+    # 작업자는 씬 하나를 한 대화에서 컷 순서대로 만든다. 앱도 씬마다 CLI 대화를 하나 두고, 첫 초안에서 스킬과 자료를
+    # 읽힌 뒤 다음 초안부터는 그 대화를 이어 간다(2026-11-24 측정: 30~40% 빨라지고, 9분 쉰 뒤에도 캐시가 살아 있었다).
+    # 대화가 너무 커지면 CLI가 앞부분을 요약하면서 세부를 잃으므로 그 전에 새로 시작한다.
+    # 한도는 모델의 대화 한도의 절반이다(이 PC의 Claude Code 기본 모델 Opus 5.5는 100만 → 50만, 캐시는 1시간 유지).
+    # 한도를 모르면(Codex 등) 14만으로 본다. 초안 수 상한은 씬 하나가 대개 한 대화에 들어가도록 잡았다.
+    CONVERSATION_MAX_DRAFTS = 12
+    CONVERSATION_MAX_TOKENS = 140_000
+    CONVERSATION_WINDOW_SHARE = 0.5
+
+    def _conversation_file(self, scene: str) -> Path:
+        return self.store.root() / paths.safe_name(scene) / "conversation.json"
+
+    def _conversations(self, scene: str) -> dict[str, Any]:
+        file = self._conversation_file(scene)
+        try:
+            data = json.loads(file.read_text(encoding="utf-8")) if file.is_file() else {}
+        except (OSError, json.JSONDecodeError):
+            data = {}
+        return data if isinstance(data, dict) else {}
+
+    def _save_conversations(self, scene: str, data: dict[str, Any]) -> None:
+        file = self._conversation_file(scene)
+        file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(file)
+
+    def _stale_reason(self, item: dict[str, Any], *, model: str, skill: str) -> str | None:
+        """이 대화를 더 이어 가면 안 되는 이유(짧은 명사구). 이어 가도 되면 None."""
+        if (item.get("model") or "") != (model or ""):
+            return "모델 설정이 바뀜"
+        if item.get("skill") and skill and item["skill"] != skill:
+            return "스킬이 바뀜"
+        if int(item.get("drafts") or 0) >= self.CONVERSATION_MAX_DRAFTS:
+            return f"한 대화에 초안 {item['drafts']}개가 쌓임"
+        window = int(item.get("context_window") or 0)
+        limit = int(window * self.CONVERSATION_WINDOW_SHARE) if window else self.CONVERSATION_MAX_TOKENS
+        if int(item.get("context_tokens") or 0) >= limit:
+            return "대화가 길어짐"
+        return None
+
+    def conversation(self, scene: str, *, skill: str = "") -> dict[str, Any]:
+        """지금 설정된 CLI로 이 씬에서 이어 가는 대화의 상태."""
+        cli = self.settings.get("cli")
+        item = self._conversations(scene).get(cli)
+        state: dict[str, Any] = {"cli": cli, "resumable": cli in clis.RESUMABLE, "active": False}
+        if item and cli in clis.RESUMABLE:
+            reason = self._stale_reason(item, model=self.settings.model(cli), skill=skill)
+            state.update(
+                {
+                    "active": reason is None,
+                    "next_new_reason": reason,
+                    "drafts": item.get("drafts", 0),
+                    "cuts": item.get("cuts", []),
+                    "started_at": item.get("started_at"),
+                    "last_used_at": item.get("last_used_at"),
+                }
+            )
+        return state
+
+    def reset_conversation(self, scene: str) -> dict[str, Any]:
+        """이 씬의 대화를 잊는다. 다음 초안은 스킬과 자료를 처음부터 읽는 새 대화로 시작한다."""
+        data = self._conversations(scene)
+        data.pop(self.settings.get("cli"), None)
+        self._save_conversations(scene, data)
+        return self.conversation(scene)
+
+    # 씬 시나리오 ------------------------------------------------------------------
+    # 작업자는 씬 시나리오, 컷 콘티, 앵커샷을 함께 읽히고 컷마다 프롬프트를 만든다. 시나리오는 씬에 직접 넣은 것
+    # (<작업 폴더>/records/<씬>/scenario.txt)이 먼저이고, 없으면 환경설정의 시나리오 폴더에서 찾는다.
+    def _scene_scenario_file(self, scene: str) -> Path:
+        return self.store.root() / paths.safe_name(scene) / "scenario.txt"
+
+    def _scenario_source(self, scene: str) -> tuple[str | None, Path | None]:
+        own = self._scene_scenario_file(scene)
+        if own.is_file():
+            return "scene", own
+        found = scenario.find_in_folder(self.settings.get("scenario_dir"), scene)
+        return ("folder", found) if found else (None, None)
+
+    def scene_scenario(self, scene: str, *, with_text: bool = False) -> dict[str, Any]:
+        """이 씬의 시나리오가 어디서 오는지(scene: 직접 넣음, folder: 시나리오 폴더, None: 없음)와 컷 목록."""
+        folder = self.settings.get("scenario_dir") or ""
+        source, path = self._scenario_source(scene)
+        info: dict[str, Any] = {
+            "scene": scene, "source": source, "file": path.name if path else None, "path": str(path) if path else None,
+            "folder": folder, "folder_ok": bool(folder) and Path(folder).is_dir(),
+        }
+        if path is None:
+            return info
+        try:
+            text = scenario.decode(path.read_bytes())
+        except (OSError, scenario.ScenarioError) as error:
+            info["error"] = str(error)
+            return info
+        parsed = scenario.parse(text)
+        info.update({"header": parsed["header"], "cuts": sorted(parsed["cuts"]), "chars": len(text)})
+        if with_text:
+            info["text"] = text
+        return info
+
+    def set_scene_scenario(self, scene: str, text: str) -> dict[str, Any]:
+        """이 씬의 시나리오를 직접 넣는다. 시나리오 폴더의 파일보다 먼저 쓴다."""
+        try:
+            clean = scenario.decode(str(text).encode("utf-8"))
+        except scenario.ScenarioError as error:
+            raise ServiceError(str(error)) from error
+        file = self._scene_scenario_file(scene)
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(clean.replace("\r\n", "\n"), encoding="utf-8")
+        return self.scene_scenario(scene)
+
+    def clear_scene_scenario(self, scene: str) -> dict[str, Any]:
+        """직접 넣은 시나리오를 지운다. 시나리오 폴더에 이 씬 파일이 있으면 그것을 쓴다."""
+        self._scene_scenario_file(scene).unlink(missing_ok=True)
+        return self.scene_scenario(scene)
+
+    def _scenario_for(self, record: dict[str, Any]) -> dict[str, Any] | None:
+        """요청문에 넣을 시나리오: 씬 전체 원문과, 이번 생성이 담는 컷들의 부분(다른 컷에서 가져온 샷의 컷 포함)."""
+        source, path = self._scenario_source(record["scene"])
+        if path is None:
+            return None
+        try:
+            text = scenario.decode(path.read_bytes())
+        except (OSError, scenario.ScenarioError):
+            return None
+        parsed = scenario.parse(text)
+        cuts = [int(record["cut"])]
+        for shot in record.get("shots") or []:
+            if shot.get("use") is not False:
+                origin = int((shot.get("origin") or {}).get("cut") or record["cut"])
+                if origin not in cuts:
+                    cuts.append(origin)
+        sections: list[dict[str, Any]] = []
+        for cut in sorted(cuts):
+            number = scenario.section_number(parsed, cut)
+            if number is not None and all(s["number"] != number for s in sections):
+                sections.append({"cut": cut, "number": number, **parsed["cuts"][number]})
+        return {"source": source, "file": path.name, "header": parsed["header"], "text": text, "sections": sections}
+
     async def start_draft(
         self,
         scene: str,
@@ -916,10 +1167,12 @@ class Service:
         base_take: str | None = None,
         seconds: int | None = None,
         fresh: bool = False,
+        new_conversation: bool = False,
     ) -> dict[str, Any]:
         """설정된 CLI로 스킬을 실행해 초안을 만든다. 수정 요청이 있으면 이전 초안을 고친 새 버전을 만든다.
 
         fresh면 이전 초안을 보지 않고 처음부터 다시 쓴다(instruction은 추가 지시로 쓴다).
+        씬에 이어 가는 대화가 있으면 그 대화에서 쓰고, new_conversation이면 새 대화로 시작한다.
         """
         record = self.store.load(scene, cut)
         mode = prompts.infer_mode(record)
@@ -935,17 +1188,52 @@ class Service:
         refs = prompts.ordered_refs(record, mode)
         cut_dir = self.store.cut_dir(scene, cut)
         cut_dir.mkdir(parents=True, exist_ok=True)
-        request = prompts.build_request(
-            record, skill=skill, mode=mode, seconds=seconds, refs=refs, cut_dir=cut_dir, instruction=instruction, base_prompt=base_prompt
-        )
+        scene_text = self._scenario_for(record)
+        common = dict(skill=skill, mode=mode, seconds=seconds, refs=refs, cut_dir=cut_dir, instruction=instruction, base_prompt=base_prompt)
+        # 새 대화는 씬 시나리오 전체를 한 번 읽히고, 이어 가는 대화에는 이번 컷 부분만 다시 붙인다.
+        request = prompts.build_request(record, scenario=scene_text, scenario_full=True, **common)
+        request_cut = prompts.build_request(record, scenario=scene_text, scenario_full=False, **common)
         model, effort = self.settings.model(cli), self.settings.effort(cli)
+        # 대화는 씬 폴더 전체를 읽을 수 있게 시작한다. 이어 갈 때는 처음 준 읽기 권한이 그대로 쓰여서, 다음 컷의 파일도 열 수 있어야 한다.
+        scene_dir = self.store.root() / paths.safe_name(scene)
+        # Codex는 요청문의 경로만으로는 이미지를 열어 보지 않을 수 있어(측정에서 이미지를 연 기록이 없었다) 직접 붙인다.
+        images = [cut_dir / ref["file"] for ref in refs if media.is_image(cut_dir / ref["file"])]
+        current = self._conversations(scene).get(cli)
+        drafting_here = any(a["kind"] == "draft" and a["scene"] == scene and a["status"] == "running" for a in self._activities.values())
+        note = None
+        if cli not in clis.RESUMABLE:
+            plan = "single"
+        elif drafting_here:
+            # 같은 대화에 두 요청이 동시에 들어가면 순서가 꼬인다. 이번 것은 대화 밖에서 한 번만 쓴다.
+            plan, note = "single", "같은 씬에서 다른 초안을 만드는 중이라 씬 대화를 쓰지 않고 따로 만들었습니다."
+        elif new_conversation or not current:
+            plan = "new"
+        else:
+            reason = self._stale_reason(current, model=model, skill=skill)
+            plan, note = ("new", f"{reason}: 새 대화로 시작했습니다.") if reason else ("continue", None)
         activity = self._activity("draft", scene, cut, "프롬프트 수정" if base_prompt else "프롬프트 작성")
-        activity["stage"] = f"{clis.NAMES[cli]} 실행 중"
+        how = {"continue": " · 씬 대화 이어 가기", "new": " · 새 대화 (스킬과 자료를 처음부터 읽음)"}.get(plan, "")
+        activity["stage"] = f"{clis.NAMES[cli]} 실행 중{how}"
 
         async def work() -> None:
-            result = await asyncio.to_thread(
-                self._cli_runner, cli, request, model=model, effort=effort, cwd=skill_dir, read_dirs=[cut_dir]
-            )
+            nonlocal plan, note
+
+            def call(text: str, session: str | None) -> clis.RunResult:
+                return self._cli_runner(
+                    cli, text, model=model, effort=effort, cwd=skill_dir, read_dirs=[scene_dir], session=session, images=images
+                )
+
+            if plan == "continue":
+                try:
+                    result = await asyncio.to_thread(call, prompts.resume_request(request_cut), current["id"])
+                except clis.CliError as error:
+                    # 대화 기록이 지워졌거나 로그인이 바뀐 경우. 새 대화로 다시 한다.
+                    plan, note = "new", f"씬 대화를 이어 가지 못해 새 대화로 시작했습니다: {str(error)[:200]}"
+                    activity["stage"] = f"{clis.NAMES[cli]} 실행 중 · 새 대화 (이어 가기 실패)"
+                    result = await asyncio.to_thread(call, request, None)
+            else:
+                result = await asyncio.to_thread(call, request, None)
+            activity["stage"] = f"{clis.NAMES[cli]} 완료"
             parsed = prompts.parse_output(result.text)
             if not parsed["prompt_en"]:
                 raise ServiceError("CLI가 프롬프트를 돌려주지 않았습니다.")
@@ -966,11 +1254,34 @@ class Service:
                     "prompt_ko": parsed["prompt_ko"],
                     "note": parsed["note"],
                     "elapsed_s": result.elapsed_s,
+                    # new: 새 대화로 시작(스킬·자료를 처음부터 읽음), continue: 씬 대화를 이어 감, single: 대화 밖에서 한 번
+                    "conversation": plan,
+                    "conversation_note": note,
                 },
             )
+            self._record_conversation(scene, cli, plan, result, model=model, skill=skill, cut_label_=cut_label(cut))
 
         self._spawn(activity, work)
         return {"activity": activity, "cut": self.cut(scene, cut)}
+
+    def _record_conversation(self, scene: str, cli: str, plan: str, result: clis.RunResult, *, model: str, skill: str, cut_label_: str) -> None:
+        if plan == "single" or not result.session:
+            return
+        data = self._conversations(scene)
+        if plan == "new" or cli not in data:
+            data[cli] = {"id": result.session, "model": model or "", "skill": skill, "started_at": now_iso(), "drafts": 0, "cuts": [], "context_tokens": 0}
+        item = data[cli]
+        item["id"] = result.session
+        item["drafts"] = int(item.get("drafts") or 0) + 1
+        if cut_label_ not in item["cuts"]:
+            item["cuts"].append(cut_label_)
+        # 실행이 알려 준 대화 크기는 누적값이 아니라 지금 크기다.
+        if result.context_tokens:
+            item["context_tokens"] = int(result.context_tokens)
+        if result.context_window:
+            item["context_window"] = int(result.context_window)
+        item["last_used_at"] = now_iso()
+        self._save_conversations(scene, data)
 
     def brief(self, scene: str, cut: int | str, *, instruction: str = "", base_version: int | None = None, seconds: int | None = None) -> dict[str, Any]:
         """대화 중인 에이전트가 직접 초안을 쓸 때 필요한 것: 읽을 스킬 파일과, CLI에 주는 것과 같은 작업 요청문."""
@@ -992,6 +1303,8 @@ class Service:
             cut_dir=cut_dir,
             instruction=instruction,
             base_prompt=base_prompt,
+            scenario=self._scenario_for(record),
+            scenario_full=True,
         )
         references = sorted(str(p) for p in (skill_dir / "references").glob("*") if p.is_file()) if (skill_dir / "references").is_dir() else []
         return {

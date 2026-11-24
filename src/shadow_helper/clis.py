@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 NAMES = {"claude": "Claude Code", "codex": "Codex CLI", "gemini": "Gemini CLI"}
+# 화면 없는 실행에서도 앞 대화를 이어 갈 수 있는 CLI. Gemini는 매번 새로 실행한다.
+RESUMABLE = ("claude", "codex")
 INSTALL_HINT = {
     "claude": "npm install -g @anthropic-ai/claude-code",
     "codex": "npm install -g @openai/codex",
@@ -33,6 +35,9 @@ class RunResult:
     text: str
     elapsed_s: float
     command: list[str]
+    session: str | None = None  # 이어 갈 수 있는 대화의 ID (Claude Code: session_id, Codex: thread_id)
+    context_tokens: int = 0  # 실행이 끝난 뒤 대화의 크기 (Claude Code만. 모르면 0)
+    context_window: int = 0  # 그 모델이 담을 수 있는 대화 크기 (Claude Code만. 모르면 0)
 
 
 def _creation_flags() -> int:
@@ -87,11 +92,19 @@ def build_command(
     effort: str = "",
     read_dirs: list[Path] | None = None,
     out_file: Path | None = None,
+    session: str | None = None,
+    images: list[Path] | None = None,
 ) -> list[str]:
-    """화면 없이 한 번 실행하는 명령. 파일은 읽기만 허용한다."""
+    """화면 없이 한 번 실행하는 명령. 파일은 읽기만 허용한다.
+
+    session을 주면 그 대화를 이어 간다. 이어 갈 때는 처음 시작할 때 준 읽기 권한(read_dirs, 읽기 전용)이 그대로 쓰인다
+    (Codex의 `exec resume`은 그 옵션을 받지 않는다). images는 Codex에만 직접 붙인다. Claude Code는 요청문의 경로를 보고 연다.
+    """
     read_dirs = [str(d) for d in (read_dirs or [])]
     if cli == "claude":
         cmd = [path, "-p", "--output-format", "json", "--disable-slash-commands"]
+        if session:
+            cmd += ["--resume", session]
         if model:
             cmd += ["--model", model]
         if effort:
@@ -101,15 +114,24 @@ def build_command(
             cmd += ["--add-dir", *read_dirs]
         return cmd
     if cli == "codex":
-        cmd = [path, "exec", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral"]
+        # --json: 대화 ID(thread_id)를 받으려고 쓴다. 답은 -o 파일에서 읽는다.
+        cmd = [path, "exec", "resume"] if session else [path, "exec", "--sandbox", "read-only"]
+        cmd += ["--skip-git-repo-check", "--json"]
+        for image in images or []:
+            # 이미지마다 -i를 하나씩 쓴다. `exec`의 -i는 값을 여러 개 받지만 `exec resume`의 -i는 하나만 받는다
+            # (codex-cli 0.172.0. 한 -i에 여러 개를 주면 resume이 "unexpected argument"로 실패했다).
+            cmd += ["-i", str(image)]
         if model:
             cmd += ["-m", model]
         if effort:
             cmd += ["-c", f"model_reasoning_effort={effort}"]
-        for directory in read_dirs:
-            cmd += ["--add-dir", directory]
+        if not session:
+            for directory in read_dirs:
+                cmd += ["--add-dir", directory]
         if out_file:
             cmd += ["-o", str(out_file)]
+        if session:
+            cmd += [session]
         cmd += ["-"]  # 지시문은 표준 입력에서 읽는다
         return cmd
     if cli == "gemini":
@@ -129,6 +151,67 @@ def preview_command(cli: str, model: str = "", effort: str = "") -> str:
     return " ".join(cmd)
 
 
+def _session_info(cli: str, stdout: str) -> tuple[str | None, int, int]:
+    """실행 결과에서 (대화 ID, 끝난 뒤 대화 크기, 모델의 대화 한도)를 꺼낸다. 크기와 한도는 Claude Code만 준다.
+
+    Claude Code의 usage.iterations는 이번 실행의 API 호출마다 하나씩이다. 마지막 호출이 읽은 양(입력 + 캐시 읽기 +
+    캐시 쓰기)에 그 답을 더하면 지금 대화의 크기다. 실행 전체의 합을 쓰면 생각(thinking)까지 겹쳐 세어 크게 나온다.
+    """
+    if cli == "claude":
+        try:
+            data = json.loads(stdout)
+        except json.JSONDecodeError:
+            return None, 0, 0
+        if not isinstance(data, dict):
+            return None, 0, 0
+        usage = data.get("usage") or {}
+        calls = [c for c in usage.get("iterations") or [] if isinstance(c, dict)]
+        last = calls[-1] if calls else {}
+        size = sum(int(last.get(k) or 0) for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"))
+        windows = [int(m.get("contextWindow") or 0) for m in (data.get("modelUsage") or {}).values() if isinstance(m, dict)]
+        return data.get("session_id"), size, max(windows or [0])
+    if cli == "codex":
+        for line in stdout.splitlines():
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(event, dict) and event.get("type") == "thread.started" and event.get("thread_id"):
+                return str(event["thread_id"]), 0, 0
+    return None, 0, 0
+
+
+def _codex_context(thread_id: str) -> tuple[int, int]:
+    """Codex 대화 기록 파일에서 (지금 대화 크기, Codex가 적용한 대화 한도)를 읽는다. 못 찾으면 (0, 0).
+
+    `exec --json`의 사용량에는 대화 한도가 없다. 대화마다 남는 기록 파일(~/.codex/sessions/…/rollout-…-<thread>.jsonl)의
+    token_count 이벤트에 마지막 호출의 크기(last_token_usage)와 model_context_window가 있다.
+    2026-11-24 이 PC: gpt-6.1-terra의 한도는 475,000(API 문서의 105만보다 작다. Codex가 정한 값이다).
+    """
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    files = sorted((home / "sessions").glob(f"*/*/*/rollout-*{thread_id}.jsonl")) if (home / "sessions").is_dir() else []
+    if not files:
+        return 0, 0
+    try:
+        lines = files[-1].read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return 0, 0
+    for line in reversed(lines):
+        if '"token_count"' not in line:
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        payload = event.get("payload") if isinstance(event.get("payload"), dict) else event
+        info = payload.get("info") if isinstance(payload, dict) else None
+        if isinstance(info, dict) and info.get("last_token_usage"):
+            last = info["last_token_usage"]
+            size = int(last.get("total_tokens") or 0) or int(last.get("input_tokens") or 0) + int(last.get("output_tokens") or 0)
+            return size, int(info.get("model_context_window") or 0)
+    return 0, 0
+
+
 def _extract(cli: str, stdout: str, out_file: Path | None) -> str:
     if cli == "claude":
         try:
@@ -143,7 +226,17 @@ def _extract(cli: str, stdout: str, out_file: Path | None) -> str:
     if cli == "codex":
         if out_file and out_file.exists():
             return out_file.read_text(encoding="utf-8", errors="replace").strip()
-        return stdout.strip()
+        # 답 파일이 없으면 --json 이벤트에서 마지막 답을 찾는다.
+        last = ""
+        for line in stdout.splitlines():
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            item = event.get("item") if isinstance(event, dict) else None
+            if isinstance(item, dict) and item.get("type") == "agent_message" and item.get("text"):
+                last = str(item["text"])
+        return last.strip()
     if cli == "gemini":
         start = stdout.find("{")
         try:
@@ -222,7 +315,11 @@ def run(
     cwd: Path | None = None,
     read_dirs: list[Path] | None = None,
     timeout_s: int = 1800,
+    session: str | None = None,
+    images: list[Path] | None = None,
 ) -> RunResult:
+    if cli not in RESUMABLE:
+        session = None
     path = find(cli)
     if not path:
         raise CliError(f"{NAMES.get(cli, cli)}가 설치되어 있지 않습니다. 설치: {INSTALL_HINT.get(cli, '')}")
@@ -231,7 +328,7 @@ def run(
     if cli == "codex":
         tmp_dir = tempfile.TemporaryDirectory(prefix="shadow-helper-")
         out_file = Path(tmp_dir.name) / "last-message.txt"
-    cmd = build_command(cli, path=path, model=model, effort=effort, read_dirs=read_dirs, out_file=out_file)
+    cmd = build_command(cli, path=path, model=model, effort=effort, read_dirs=read_dirs, out_file=out_file, session=session, images=images)
     started = time.monotonic()
     try:
         done = _run_process(cmd, prompt, cwd, timeout_s)
@@ -243,7 +340,12 @@ def run(
         if not text:
             tail = (done.stderr or "").strip()[-600:]
             raise CliError(f"{NAMES[cli]}가 빈 결과를 반환했습니다. {tail}")
-        return RunResult(text=text, elapsed_s=round(elapsed, 1), command=cmd)
+        new_session, size, window = _session_info(cli, done.stdout or "")
+        if cli == "codex" and (new_session or session):
+            size, window = _codex_context(new_session or session)
+        return RunResult(
+            text=text, elapsed_s=round(elapsed, 1), command=cmd, session=new_session or session, context_tokens=size, context_window=window
+        )
     except subprocess.TimeoutExpired as error:
         raise CliError(f"{NAMES[cli]}가 {timeout_s}초 안에 끝나지 않았습니다. 터미널에서 `{cli}`를 한 번 실행해 로그인 상태를 확인해 주세요.") from error
     finally:

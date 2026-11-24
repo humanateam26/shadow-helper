@@ -186,12 +186,101 @@ def test_shots_of_other_cuts_are_shown_as_pictures_before_their_materials_are_fe
         thumb = listing["cuts"][1]["shots"][0]["thumb_url"]
         assert thumb == "/api/scenes/S12/cuts/2/thumb?shot=A"
         picture = client.get(thumb)
-        assert picture.status_code == 200 and picture.headers["content-type"] == "image/png"
+        assert picture.status_code == 200 and picture.headers["content-type"].startswith("image/")
         cache = Path(service.settings.get("work_dir")) / "cache" / "thumbs"
-        assert len(list(cache.glob("S12_C02_A_*.png"))) == 1
+        assert len(list(cache.glob("S12_C02_A_*"))) == 1, "줄인 그림 하나만 남고 받은 원본은 지운다"
         assert client.get("/api/scenes/S12/cuts/2/thumb?shot=Z").status_code == 404
 
         client.post("/api/cuts/S12/2/materials")
         local = client.get("/api/scenes/S12/shots").json()["cuts"][1]["shots"][0]["thumb_url"]
         assert local.startswith("/files/S12/C02/inputs/"), "자료를 받은 컷은 이 PC의 앵커샷을 보여 준다"
         assert client.get("/api/cuts/S12/2").json()["shots"][0]["thumb_url"] == local
+
+
+async def test_manual_shots_keep_their_name_when_master_keyframe_renumbers_them(service, monkeypatch):
+    """수동으로 추가한 샷은 label이 없고 EX-n으로 보인다. EX-n은 위치로 매번 매기는 번호라 앞에 수동 샷이 끼면 밀린다.
+
+    한 번 받은 샷은 처음 이름을 계속 쓴다(입력·테이크·채택이 그 이름으로 묶여 있다). 새로 낀 샷이 이미 쓰는 이름을
+    받게 되면 variation id 끝부분을 이름으로 쓴다.
+    """
+    detail = await service.fetch_materials("S20", 1)
+    assert [s["label"] for s in detail["shots"]] == ["A", "B", "EX-1"]
+    old = next(s for s in detail["shots"] if s["label"] == "EX-1")
+    assert old["display_code"] == "S20-C01-EX-1"
+    anchor_of_old = [i["id"] for i in detail["inputs"] if i.get("shot") == "EX-1"]
+
+    scene = fakes.SCENES["S20"]
+    monkeypatch.setitem(fakes.SCENES, "S20", {**scene, "cuts": [(1, "무대 의상으로 갈아입는다", 9.0, ["A", "+M000001", "B", "+M5E7DAC"]), *scene["cuts"][1:]]})
+    service._scene_cache.clear()  # 씬 보드는 master-keyframe 응답을 잠깐 캐시한다
+    board = await service.cuts("S20")
+    assert [s["label"] for s in board["cuts"][0]["shots"]] == ["A", "M000001", "B", "EX-1"]
+
+    detail = await service.fetch_materials("S20", 1)
+    shots = {s["label"]: s for s in detail["shots"]}
+    assert set(shots) == {"A", "B", "EX-1", "M000001"}
+    assert shots["EX-1"]["display_code"] == "S20-C01-EX-2", "master-keyframe에서 보이는 번호는 따라 바뀐다"
+    assert shots["EX-1"]["variation_id"] == "S20-C01-M5E7DAC"
+    assert [i["id"] for i in detail["inputs"] if i.get("shot") == "EX-1"] == anchor_of_old, "같은 샷의 자료를 다시 받지 않는다"
+
+    listing = (await service.scene_shots("S20"))["cuts"][0]["shots"]
+    assert [s["label"] for s in listing] == ["A", "M000001", "B", "EX-1"]
+    assert (await service.shot_thumb("S20", 1, "M000001")).is_file()
+
+
+async def test_a_costume_range_that_starts_mid_cut_brings_both_sheets(service):
+    """S20 미나는 1컷 샷 B부터 무대 의상이다. 샷 A용 평상복과 B·EX-1용 무대 의상 시트를 둘 다 받고 이름에 샷을 적는다.
+
+    i2v는 앵커샷과 등장 캐릭터 시트를 함께 넣는 것이 기본이다. 샷 관찰로 그 컷에 나오는 캐릭터를 알면
+    그 시트를 켜고, 나오지 않는 캐릭터의 시트는 받아만 두고 꺼 둔다(의상 범위가 그 컷을 덮어도).
+    """
+    detail = await service.fetch_materials("S20", 1)
+    assert [s["characters"] for s in detail["shots"]] == [["MINA"], ["MINA"], ["MINA"]]
+    sheets = {i["title"]: i["use"] for i in detail["inputs"] if i["kind"] == "sheet"}
+    assert sheets == {"캐릭터 시트 미나 · 샷 A": True, "캐릭터 시트 미나 · 샷 B, EX-1": True, "캐릭터 시트 소라": False}
+    detail = await service.fetch_materials("S20", 2)
+    assert {i["title"]: i["use"] for i in detail["inputs"] if i["kind"] == "sheet"} == {"캐릭터 시트 미나": False, "캐릭터 시트 소라": True}
+
+
+async def test_length_and_characters_follow_the_shots_being_made(service):
+    """실서버 컷은 컷 길이가 비어 있고 샷마다 길이가 있다. 처음 잡는 길이는 이번에 생성할 샷 길이의 합이다.
+
+    씬의 캐릭터는 엑스트라까지 많으니, 시트를 켠 캐릭터만 별칭과 함께 요청문에 적는다.
+    """
+    await service.fetch_materials("S12", 1)
+    assert service.brief("S12", 1)["seconds"] == 6
+    service.edit_shots("S12", 1, use={"C": False})
+    assert service.brief("S12", 1)["seconds"] == 4
+
+    request = service.brief("S12", 1)["request"]
+    assert "- 매니저 (MANAGER)" in request and "- 소라 (SORA)" in request
+    sheet = next(i for i in service.cut("S12", 1)["inputs"] if i["kind"] == "sheet" and i.get("character_id") == "SORA")
+    service.update_input("S12", 1, sheet["id"], use=False)
+    request = service.brief("S12", 1)["request"]
+    section = request.split("## 등장 캐릭터")[1].split("## 에셋")[0]
+    assert "- 매니저 (MANAGER)" in section and "소라" not in section
+
+
+def test_request_puts_acting_before_the_word_limit(service):
+    """Codex가 스킬의 900단어 상한을 지키느라 연기를 줄였다(2026-11-24). 요청문이 연기를 앞에 두고 줄일 곳을 정한다."""
+    request = service.brief("S12", 1)["request"]
+    assert "연기 묘사가 분량 상한보다 먼저다" in request and "멀티컷 1,600단어" in request
+    assert request.index("## 분량") < request.index("## 출력")
+
+
+async def test_props_and_backgrounds_come_in_switched_off(service):
+    """master-keyframe에 등록된 소품·배경은 모두 받되 처음엔 꺼 둔다. 범위와 다르게 쓰일 수 있어서 켜는 것은 작업자가 정한다.
+    master-keyframe 범위가 이 컷을 덮으면 이름에 참고로만 적고, 켠 것은 이름과 설명이 요청문에 들어간다."""
+    detail = await service.fetch_materials("S20", 1)
+    extras = {i["title"]: i["use"] for i in detail["inputs"] if i["kind"] in ("prop", "background")}
+    assert extras == {"소품 레퍼런스 보석함 · master-keyframe: 샷 B 적용": False, "배경 레퍼런스 대기실": False}
+    detail = await service.fetch_materials("S20", 2)
+    assert {i["title"]: i["use"] for i in detail["inputs"] if i["kind"] == "background"} == {"배경 레퍼런스 대기실 · master-keyframe: 이 컷 적용": False}
+
+    detail = service.cut("S20", 1)
+    prop = next(i for i in detail["inputs"] if i["kind"] == "prop")
+    assert "보석함" not in service.brief("S20", 1)["request"], "꺼 둔 소품은 요청문에 없다"
+    detail = service.update_input("S20", 1, prop["id"], use=True)
+    kinds = [next(i["kind"] for i in detail["inputs"] if i["id"] == r["input_id"]) for r in detail["refs"]]
+    assert kinds.index("prop") < kinds.index("anchor") and kinds.index("sheet") < kinds.index("prop"), "i2v: 시트 → 배경 → 소품 → 앵커"
+    request = service.brief("S20", 1)["request"]
+    assert "소품 레퍼런스 보석함" in request and "설명: A small ivory jewelry case with a gold clasp." in request

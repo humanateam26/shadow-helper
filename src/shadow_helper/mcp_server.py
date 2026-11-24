@@ -192,6 +192,11 @@ def _cut_view(data: dict[str, Any], *, prompts: bool = False) -> dict[str, Any]:
     if data["drafts"]:
         latest = data["drafts"][-1]
         view["latest_draft"] = {"version": latest["version"], "prompt_en": latest["prompt_en"], "prompt_ko": latest.get("prompt_ko")}
+        if latest.get("conversation_note"):
+            view["latest_draft"]["conversation_note"] = latest["conversation_note"]
+    conversation = data.get("conversation") or {}
+    if conversation.get("resumable"):
+        view["cli_conversation"] = {k: conversation.get(k) for k in ("active", "drafts", "cuts", "next_new_reason") if conversation.get(k) is not None}
     if prompts:
         keep = {"label", "runtime_seconds", "summary", "note", "shot_size", "lens", "camera_position", "movement", "directing_point", "dof", "primary_focus", "focus_planes", "focus_transition", "focus_purpose"}
         view["conti"] = [{k: v for k, v in s.items() if k in keep} for s in data.get("shots") or [] if s.get("use") is not False]
@@ -256,6 +261,20 @@ async def list_cuts(scene: str) -> str:
 
 
 @mcp.tool(structured_output=False)
+async def scene_scenario(scene: str, text: str = "", clear: bool = False, with_text: bool = False) -> str:
+    """씬 시나리오를 보거나 넣는다. 시나리오는 프롬프트 요청문에 들어간다(씬 대화를 새로 시작할 때 씬 전체, 이어 갈 때 그 컷 부분).
+    text를 주면 이 씬에 직접 넣는다(환경설정의 시나리오 폴더보다 우선). clear=True면 직접 넣은 것을 지우고 폴더 파일을 쓴다.
+    아무것도 안 주면 지금 쓰는 시나리오가 어디서 오는지(source: scene | folder | 없음)와 컷 목록을 준다. with_text=True면 원문도 준다."""
+    if text.strip():
+        data = await _call("PUT", f"/api/scenes/{scene}/scenario", body={"text": text})
+    elif clear:
+        data = await _call("DELETE", f"/api/scenes/{scene}/scenario")
+    else:
+        data = await _call("GET", f"/api/scenes/{scene}/scenario", params={"text": "true" if with_text else None})
+    return _out({k: data.get(k) for k in ("scene", "source", "file", "folder", "header", "cuts", "chars", "error", "text") if data.get(k) is not None})
+
+
+@mcp.tool(structured_output=False)
 async def get_cut(scene: str, cut: int, with_prompts: bool = False) -> str:
     """컷 하나의 자료·레퍼런스 순서·초안·테이크. with_prompts=true면 콘티와 테이크별 프롬프트도 포함."""
     return _dump(_cut_view(await _call("GET", _path(scene, cut)), prompts=with_prompts))
@@ -269,7 +288,7 @@ async def fetch_materials(scene: str, cut: int) -> str:
 
 @mcp.tool(structured_output=False)
 async def add_file(scene: str, cut: int, kind: str, path: str, shot: str = "", character_id: str = "") -> str:
-    """작업자 PC의 파일을 컷에 등록한다. kind: anchor | previz | blockout | sheet | background (그 밖에 anchor_upscaled, anchor_clean). path는 절대 경로."""
+    """작업자 PC의 파일을 컷에 등록한다. kind: anchor | previz | blockout | sheet | background | prop (그 밖에 anchor_upscaled, anchor_clean). path는 절대 경로."""
     body = {"kind": kind, "path": path, "shot": shot or None, "character_id": character_id or None}
     return _dump(_cut_view(await _call("POST", _path(scene, cut, "/paths"), body=body)))
 
@@ -363,10 +382,13 @@ async def save_draft(scene: str, cut: int, prompt_en: str, prompt_ko: str = "", 
 
 
 @mcp.tool(structured_output=False)
-async def draft_with_cli(scene: str, cut: int, instruction: str = "", base_version: int | None = None, base_take: str = "", seconds: int | None = None) -> str:
+async def draft_with_cli(
+    scene: str, cut: int, instruction: str = "", base_version: int | None = None, base_take: str = "", seconds: int | None = None, new_conversation: bool = False
+) -> str:
     """작업자 PC에 설치된 CLI(환경설정에서 고른 것)로 스킬을 실행해 초안을 만든다. instruction을 주면 최신 초안(또는 base_version/base_take)을 고친다.
+    CLI는 씬마다 대화 하나를 이어 간다(첫 초안에서 스킬과 자료를 읽고, 다음 컷부터는 바로 쓴다). new_conversation=True면 새 대화로 시작한다.
     몇 분 걸린다. wait로 기다린 뒤 latest_draft를 확인한다."""
-    body = {"instruction": instruction, "base_version": base_version, "base_take": base_take or None, "seconds": seconds}
+    body = {"instruction": instruction, "base_version": base_version, "base_take": base_take or None, "seconds": seconds, "new_conversation": new_conversation}
     data = await _call("POST", _path(scene, cut, "/drafts/run"), body=body)
     return _out({"started": data["activity"]["title"], "with": data["activity"]["stage"], "next": "wait"})
 

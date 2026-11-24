@@ -41,6 +41,11 @@ class DraftRunBody(BaseModel):
     base_take: str | None = None
     seconds: int | None = None
     fresh: bool = False
+    new_conversation: bool = False
+
+
+class ScenarioBody(BaseModel):
+    text: str
 
 
 class DraftSaveBody(BaseModel):
@@ -139,6 +144,26 @@ def create_app(service: Service) -> FastAPI:
     @app.get("/api/scenes/{scene}/cuts/{cut}/thumb")
     async def shot_thumb(scene: str, cut: str, shot: str):
         return FileResponse(await service.shot_thumb(scene, cut, shot), headers={"Cache-Control": "max-age=300"})
+
+    @app.get("/api/scenes/{scene}/scenario")
+    async def scene_scenario(scene: str, text: bool = False):
+        return service.scene_scenario(scene, with_text=text)
+
+    @app.put("/api/scenes/{scene}/scenario")
+    async def scene_scenario_set(scene: str, body: ScenarioBody):
+        return service.set_scene_scenario(scene, body.text)
+
+    @app.delete("/api/scenes/{scene}/scenario")
+    async def scene_scenario_clear(scene: str):
+        return service.clear_scene_scenario(scene)
+
+    @app.get("/api/scenes/{scene}/conversation")
+    async def scene_conversation(scene: str):
+        return service.conversation(scene)
+
+    @app.delete("/api/scenes/{scene}/conversation")
+    async def scene_conversation_reset(scene: str):
+        return service.reset_conversation(scene)
 
     @app.get("/api/scenes/{scene}/reel")
     async def reel(scene: str):

@@ -110,6 +110,26 @@ def info(path: Path) -> dict[str, Any]:
     return meta
 
 
+def shrink_image(source: Path, dest: Path, width: int = 480) -> bool:
+    """고르는 화면에 쓸 작은 그림(JPEG)을 dest에 쓴다. ffmpeg가 없거나 실패하면 False.
+
+    master-keyframe에는 미리보기 경로가 없어서(2026-11-24 실서버에서 404) 앵커샷 원본(장당 2~3MB)을 받아 줄인다.
+    """
+    exe = shutil.which("ffmpeg")
+    if not exe:
+        return False
+    try:
+        done = subprocess.run(
+            [exe, "-y", "-v", "error", "-i", str(source), "-vf", f"scale='min({width},iw)':-2", "-frames:v", "1", "-q:v", "4", str(dest)],
+            capture_output=True,
+            timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return done.returncode == 0 and dest.is_file() and dest.stat().st_size > 0
+
+
 # 이어 붙이기 ------------------------------------------------------------------
 class JoinError(RuntimeError):
     pass

@@ -63,7 +63,7 @@ def test_agent_view_is_compact(client):
     cut = client.post("/api/cuts/S17/3/materials").json()
     view = mcp_server._cut_view(cut)
     # 블록아웃이 아직 없으므로 i2v 순서: 캐릭터 시트 → 앵커샷
-    assert view["reference_order"] == ["@image1=캐릭터 시트 MINA", "@image2=캐릭터 시트 JIHO", "@image3=앵커샷 A (QC 승인본)"]
+    assert view["reference_order"] == ["@image1=캐릭터 시트 미나", "@image2=캐릭터 시트 지호", "@image3=앵커샷 A (QC 승인본)"]
     assert view["inputs"][0]["file"] == "inputs/anchor_in1.png"
     assert "conti" not in view and len(json.dumps(view, ensure_ascii=False)) < 1600
     assert "conti" in mcp_server._cut_view(cut, prompts=True)
