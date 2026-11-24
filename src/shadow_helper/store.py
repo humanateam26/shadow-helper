@@ -165,7 +165,10 @@ def take_credits(take: dict[str, Any]) -> dict[str, Any]:
 
 
 def summarize(data: dict[str, Any], *, busy: bool = False) -> dict[str, Any]:
-    """씬 보드 카드에 쓰는 요약. busy는 이 컷의 초안 작성 같은 진행 중 작업이 있는지."""
+    """씬 보드 카드에 쓰는 요약. busy는 이 컷에서 프롬프트 초안을 쓰는 중인지(초안 작업만 센다).
+
+    전에는 돌고 있는 작업이면 무엇이든 busy로 넘겨 "프롬프트 작성 중"으로 보였다. 드래프트를 1080p로 완성하는 중에도
+    그랬다(2026-11-24, 테이크는 이미 done이라 "생성 중"에 걸리지 않았다)."""
     inputs = data["inputs"]
     takes = data["takes"]
     has_material = bool(data.get("materials")) or bool(inputs)
@@ -173,6 +176,7 @@ def summarize(data: dict[str, Any], *, busy: bool = False) -> dict[str, Any]:
     prep_failed = any(item.get("status") == "error" for item in inputs)
     prep_done = any(item["kind"] in DERIVED_KINDS and item.get("status") == "ready" for item in inputs)
     gen_running = any(take["status"] in RUNNING for take in takes)
+    final_running = any((take.get("final") or {}).get("status") in RUNNING for take in takes)
     done_takes = [take for take in takes if take["status"] == "done"]
     last_failed = bool(takes) and takes[-1]["status"] == "failed"
     picked = data.get("picked") or []
@@ -187,13 +191,15 @@ def summarize(data: dict[str, Any], *, busy: bool = False) -> dict[str, Any]:
     steps = {
         "material": step(has_material),
         "prep": step(prep_done, prep_running, prep_failed),
-        "generate": step(bool(done_takes), gen_running, last_failed),
+        "generate": step(bool(done_takes), gen_running or final_running, last_failed),
         "pick": "picked" if picked else "none",
     }
     if picked:
         group, status = "picked", "채택"
     elif gen_running:
         group, status = "running", "생성 중"
+    elif final_running:
+        group, status = "running", "1080p 완성 중"
     elif prep_running:
         group, status = "running", "전처리 중"
     elif busy:

@@ -121,7 +121,10 @@ class Service:
         return sorted(items, key=lambda a: a["started_at"], reverse=True)
 
     def _busy(self, scene: str, label: str) -> bool:
-        return any(a["status"] == "running" and a["scene"] == scene and a["cut"] == label for a in self._activities.values())
+        """이 컷에서 프롬프트 초안을 쓰는 중인지. 생성·완성·전처리는 기록(테이크·입력의 상태)으로 따로 보인다."""
+        return any(
+            a["status"] == "running" and a["kind"] == "draft" and a["scene"] == scene and a["cut"] == label for a in self._activities.values()
+        )
 
     async def wait_idle(self, timeout_s: float = 60.0) -> None:
         """테스트용: 배경 작업이 모두 끝날 때까지 기다린다."""

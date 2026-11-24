@@ -161,3 +161,17 @@ async def test_history_counts_the_1080p_finish_too(service):
     assert log["summary"]["credits_charged"] == 336 and log["summary"]["credits_final"] == 240
     assert log["summary"]["credits_charged"] == service._spent_today(), "전체 기록과 화면 위 오늘 사용량이 같다"
     assert service.cut("S12", 1)["summary"]["credits"] == 336
+
+
+async def test_the_cut_card_says_finishing_not_writing_while_finalizing(service):
+    """드래프트를 1080p로 완성하는 동안 씬 보드 카드가 "프롬프트 작성 중"으로 보였다(2026-11-24)."""
+    take = await make_draft_take(service)
+    service._patch_take("S12", 1, take["id"], {"final": {"status": "running", "credits_estimated": 510}})
+    service._activities["fin"] = {"id": "fin", "kind": "generate", "scene": "S12", "cut": "C01", "status": "running"}
+    summary = (await service.cuts("S12"))["cuts"][0]
+    assert (summary["group"], summary["status"], summary["steps"]["generate"]) == ("running", "1080p 완성 중", "running")
+
+    service._patch_take("S12", 1, take["id"], {"final": None})
+    service._activities["fin"]["status"] = "done"
+    service._activities["draft"] = {"id": "draft", "kind": "draft", "scene": "S12", "cut": "C01", "status": "running"}
+    assert (await service.cuts("S12"))["cuts"][0]["status"] == "프롬프트 작성 중"

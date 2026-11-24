@@ -1060,6 +1060,8 @@ const actions = {
     if (data) { dialog.close(); applyCut(data); }
   },
   'dialog-close': () => dialog.close(),
+  'scroll-top': () => window.scrollTo({ top: 0, behavior: 'smooth' }),
+  'scroll-bottom': () => window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'smooth' }),
   finalize: (el) => openFinalize(el.dataset.id),
   'scenario-open': () => openScenario(),
   'scenario-save': async () => {
@@ -1191,6 +1193,15 @@ const submits = {
     if (await saveSetting({ morphic_project_id: match[0].toLowerCase(), morphic_project_name: form.name.value.trim() }, `프로젝트를 ${form.name.value.trim()}(으)로 정했습니다`)) form.reset();
   },
 };
+
+// 맨 위·맨 아래 버튼은 화면이 한 화면 반 이상 길 때만 보인다. 화면은 3초마다 다시 그려지므로 주기적으로도 확인한다.
+function updateJump() {
+  const jump = document.getElementById('jump');
+  if (jump) jump.hidden = document.documentElement.scrollHeight <= window.innerHeight * 1.5;
+}
+window.addEventListener('resize', updateJump);
+window.addEventListener('scroll', updateJump, { passive: true });
+setInterval(updateJump, 1000);
 
 document.addEventListener('click', (event) => {
   const el = event.target.closest('[data-act]');
