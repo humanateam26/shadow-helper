@@ -164,6 +164,15 @@ def _cut_view(data: dict[str, Any], *, prompts: bool = False) -> dict[str, Any]:
             "picked": take["id"] in (data.get("picked") or []),
             "covers": take.get("covers_text"),
         }
+        if take.get("draft"):
+            # 드래프트 테이크: 1080p로 완성할 수 있는지, 완성 상태
+            final = take.get("final") or {}
+            entry["draft"] = {
+                "can_finalize": take.get("can_finalize"),
+                "days_left": take.get("final_days_left"),
+                "final": final.get("status"),
+                "final_credits": final.get("credits_charged") if final.get("credits_charged") is not None else final.get("credits_estimated"),
+            }
         if prompts:
             entry["prompt_en"] = take.get("prompt_en")
         takes.append(entry)
@@ -395,16 +404,33 @@ async def draft_with_cli(
 
 
 @mcp.tool(structured_output=False)
-async def estimate(scene: str, cut: int, resolution: str = "", seconds: int | None = None) -> str:
-    """생성 예상 크레딧(Seedance 2.5, 21:9). resolution: 480p | 720p | 1080p. 오늘 사용량과 하루 한도도 준다."""
-    return _out(await _call("GET", _path(scene, cut, "/estimate"), params={"resolution": resolution, "seconds": seconds}))
+async def finalize_take(scene: str, cut: int, take: str, confirmed_credits: int | None = None) -> str:
+    """드래프트(Seedance 2.5 Draft)로 만든 테이크를 같은 영상의 1080p로 완성한다. 조직 크레딧을 쓴다.
+    confirmed_credits 없이 부르면 예상 크레딧을 준다(exact=false면 실제 단가를 아직 몰라 1080p 새 생성 단가로 잡은 상한이다).
+    그 값을 사용자에게 보여 주고 동의를 받은 뒤 confirmed_credits에 넣어 다시 부른다. 완성되면 테이크의 영상이 1080p로 바뀌고
+    이어보기·내보내기도 1080p를 쓴다. 드래프트를 만든 지 14일이 지나면 완성할 수 없다. wait로 기다린다."""
+    path = _path(scene, cut, f"/takes/{take}/finalize")
+    if confirmed_credits is None:
+        return _out(await _call("GET", path))
+    data = await _call("POST", path, body={"confirmed_credits": confirmed_credits})
+    return _out({"take": data["take"], "status": data["final"]["status"], "credits_estimated": data["final"]["credits_estimated"], "next": "wait"})
 
 
 @mcp.tool(structured_output=False)
-async def generate(scene: str, cut: int, confirmed_credits: int, draft_version: int | None = None, resolution: str = "", seconds: int | None = None, force_refs: bool = False) -> str:
+async def estimate(scene: str, cut: int, resolution: str = "", seconds: int | None = None, draft: bool = False) -> str:
+    """생성 예상 크레딧(Seedance 2.5, 21:9). resolution: 480p | 720p | 1080p. 오늘 사용량과 하루 한도도 준다.
+    draft=True면 Seedance 2.5 Draft(480p 미리보기, 14일 안에 finalize_take로 같은 영상을 1080p로 완성 가능)의 값이다."""
+    return _out(await _call("GET", _path(scene, cut, "/estimate"), params={"resolution": resolution, "seconds": seconds, "draft": "true" if draft else None}))
+
+
+@mcp.tool(structured_output=False)
+async def generate(
+    scene: str, cut: int, confirmed_credits: int, draft_version: int | None = None, resolution: str = "", seconds: int | None = None, force_refs: bool = False, draft: bool = False
+) -> str:
     """Morphic에서 영상을 생성한다. 조직 크레딧을 쓴다 — estimate의 total을 사용자에게 보여 주고 동의를 받은 뒤, 그 값을 confirmed_credits에 넣어 부른다.
-    최신 초안(또는 draft_version)과 현재 레퍼런스를 작업자 본인의 Morphic 프로젝트에 올려 생성한다. 몇 분 걸린다. wait로 기다린다."""
-    body = {"confirmed_credits": confirmed_credits, "draft_version": draft_version, "resolution": resolution or None, "seconds": seconds, "force_refs": force_refs}
+    최신 초안(또는 draft_version)과 현재 레퍼런스를 작업자 본인의 Morphic 프로젝트에 올려 생성한다. 몇 분 걸린다. wait로 기다린다.
+    draft=True면 Seedance 2.5 Draft로 480p 미리보기를 만든다(estimate도 draft=True로 본 값을 넣는다)."""
+    body = {"confirmed_credits": confirmed_credits, "draft_version": draft_version, "resolution": resolution or None, "seconds": seconds, "force_refs": force_refs, "draft_mode": draft}
     data = await _call("POST", _path(scene, cut, "/generate"), body=body)
     take = data["take"]
     return _out({"take": take["id"], "status": take["status"], "credits_estimated": take["credits_estimated"], "project": take["project_name"], "next": "wait"})

@@ -66,6 +66,11 @@ class GenerateBody(BaseModel):
     resolution: str | None = None
     seconds: int | None = None
     force_refs: bool = False
+    draft_mode: bool = False
+
+
+class FinalizeBody(BaseModel):
+    confirmed_credits: int | None = None
 
 
 class ImportShotBody(BaseModel):
@@ -228,8 +233,16 @@ def create_app(service: Service) -> FastAPI:
         return service.brief(scene, cut, instruction=instruction, base_version=base_version, seconds=seconds)
 
     @app.get("/api/cuts/{scene}/{cut}/estimate")
-    async def estimate(scene: str, cut: str, resolution: str | None = None, seconds: int | None = None):
-        return service.estimate(scene, cut, resolution, seconds)
+    async def estimate(scene: str, cut: str, resolution: str | None = None, seconds: int | None = None, draft: bool = False):
+        return service.estimate(scene, cut, resolution, seconds, draft=draft)
+
+    @app.get("/api/cuts/{scene}/{cut}/takes/{take}/finalize")
+    async def finalize_estimate(scene: str, cut: str, take: str):
+        return service.finalize_estimate(scene, cut, take)
+
+    @app.post("/api/cuts/{scene}/{cut}/takes/{take}/finalize")
+    async def finalize(scene: str, cut: str, take: str, body: FinalizeBody):
+        return await service.start_finalize(scene, cut, take, confirmed_credits=body.confirmed_credits)
 
     @app.post("/api/cuts/{scene}/{cut}/generate")
     async def generate(scene: str, cut: str, body: GenerateBody):

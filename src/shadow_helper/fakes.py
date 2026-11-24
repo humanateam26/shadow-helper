@@ -7,6 +7,7 @@ master-keyframe과 depth-your-3d는 코드에서, Morphic은 실제 MCP 호출 �
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta
 import json
 import struct
 import time
@@ -404,6 +405,19 @@ class FakeMorphic:
         self.generations[generation_id] = {"request": kwargs, "polls": 0}
         return {"generation_id": generation_id, "estimated_credits": None, "raw": {}}
 
+    # 드래프트 1080p 완성의 가짜 청구액(초당). 실제 단가는 Morphic 목록에 없다.
+    FINAL_PER_SECOND = 40
+
+    async def finalize_draft(self, **kwargs: Any) -> dict[str, Any]:
+        self._require()
+        source = next((g for g in self.generations.values() if g.get("asset_id") == kwargs["asset_id"]), None)
+        if source is None or "Draft" not in str(source["request"].get("model")):
+            raise RuntimeError("드래프트로 만든 영상만 완성할 수 있습니다.")
+        generation_id = str(uuid.uuid4())
+        request = {"finalize": True, "seconds": source["request"]["seconds"], **kwargs}
+        self.generations[generation_id] = {"request": request, "polls": 0}
+        return {"generation_id": generation_id, "estimated_credits": None, "raw": {}}
+
     async def wait(self, generation_ids: list[str], wait_seconds: int = 30) -> list[dict[str, Any]]:
         states = []
         if self.delay_s:
@@ -416,7 +430,11 @@ class FakeMorphic:
             elif self.fail:
                 states.append({"generation_id": generation_id, "status": "failed", "error_message": "모델이 요청을 처리하지 못했습니다.", "credits_charged": 0, "assets": []})
             else:
-                asset = {"id": str(uuid.uuid4()), "type": "video", "url": "demo://clip", "studio_url": None}
+                asset = entry.get("asset") or {"id": str(uuid.uuid4()), "type": "video", "url": "demo://clip", "studio_url": None}
+                if "Draft" in str(entry["request"].get("model")):
+                    expires = datetime.now().astimezone() + timedelta(days=14)
+                    asset["final_generation_expires_at"] = expires.isoformat(timespec="seconds")
+                entry["asset"], entry["asset_id"] = asset, asset["id"]
                 states.append({"generation_id": generation_id, "status": "succeeded", "error_message": None, "credits_charged": None, "assets": [asset]})
         return states
 
@@ -425,6 +443,8 @@ class FakeMorphic:
             from . import pricing
 
             request = self.generations[arguments["generation_id"]]["request"]
+            if request.get("finalize"):
+                return {"status": "succeeded", "credits_charged": self.FINAL_PER_SECOND * int(request["seconds"])}
             videos = [4.0] * len(request.get("video_asset_ids") or [])
             charged = pricing.estimate(request["resolution"], request["seconds"], videos)["total"]
             return {"status": "succeeded", "credits_charged": charged}

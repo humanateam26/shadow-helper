@@ -517,11 +517,11 @@ async function ensureEstimate() {
   if (!draft) return;
   const resolution = ui.resolution || c.estimate.resolution;
   const seconds = draft.seconds || c.seconds_default;
-  const key = `${resolution}|${seconds}|${c.refs.map((r) => r.input_id).join(',')}`;
+  const key = `${resolution}|${seconds}|${ui.draftMode ? 'draft' : 'full'}|${c.refs.map((r) => r.input_id).join(',')}`;
   if (ui.estKey === key) return;
   ui.estKey = key;
   try {
-    ui.estimate = await api('GET', cutPath(`/estimate?resolution=${enc(resolution)}&seconds=${seconds}`));
+    ui.estimate = await api('GET', cutPath(`/estimate?resolution=${enc(resolution)}&seconds=${seconds}${ui.draftMode ? '&draft=true' : ''}`));
   } catch (error) {
     ui.estimate = { error: error.message };
   }
@@ -597,7 +597,8 @@ function renderCut() {
         ${refsChanged ? '<p class="note fail">이 초안을 만든 뒤 레퍼런스 구성이 바뀌어 @image/@video 번호가 다를 수 있습니다. 수정 요청으로 새 버전을 만드는 것이 안전합니다.</p>' : ''}
         <div class="row">
           <button class="btn primary" data-act="gen-open"${blocked || generating ? ' disabled' : ''}>Morphic에서 생성${est.total ? ` · 예상 ${num(est.total)} 크레딧` : ''}</button>
-          <label class="row" style="gap:6px">해상도<select id="resolution" data-change="resolution" class="w-s">${['480p', '720p', '1080p'].map((r) => `<option${(ui.resolution || c.estimate.resolution) === r ? ' selected' : ''}>${r}</option>`).join('')}</select></label>
+          <label class="row" style="gap:6px">해상도<select id="resolution" data-change="resolution" class="w-s"${ui.draftMode ? ' disabled' : ''}>${ui.draftMode ? '<option selected>480p</option>' : ['480p', '720p', '1080p'].map((r) => `<option${(ui.resolution || c.estimate.resolution) === r ? ' selected' : ''}>${r}</option>`).join('')}</select></label>
+          <label class="row" style="gap:6px" title="Seedance 2.5 Draft: 빠른 480p 미리보기(일반 480p와 같은 값). 마음에 들면 14일 안에 같은 영상을 1080p로 완성합니다."><input type="checkbox" data-change="draftmode"${ui.draftMode ? ' checked' : ''}>드래프트 (480p 미리보기)</label>
           <button class="btn" data-act="edit-start">직접 고치기</button>
           <button class="btn" data-act="copy" data-what="draft">복사</button>
           <span class="small muted">${blocked ? esc(blocked) : generating ? '생성이 진행 중입니다' : `생성 위치: Morphic 프로젝트 <strong>${esc(c.project.name)}</strong>`}</span>
@@ -678,11 +679,12 @@ function renderCut() {
           <button class="btn" data-act="base-take">이 프롬프트를 고쳐 다시 만들기</button>
           <button class="btn" data-act="memo-start">메모 ${t.memo ? '고치기' : '쓰기'}</button>
         </div>
+        ${finalHtml(t)}
         ${memo}
         <dl class="kv">
-          <div><dt>모델 · 방식</dt><dd>${esc(t.model)} · ${t.mode}</dd></div>
+          <div><dt>모델 · 방식</dt><dd>${esc(t.model)} · ${t.mode}${t.final?.status === 'done' ? ' → 1080p 완성' : ''}</dd></div>
           <div><dt>해상도 · 길이</dt><dd>${t.resolution} · ${t.seconds}초 · ${t.aspect_ratio}</dd></div>
-          <div><dt>크레딧</dt><dd>${t.credits_charged != null ? `${num(t.credits_charged)} (과금)` : `${num(t.credits_estimated)} (예상)`}</dd></div>
+          <div><dt>크레딧</dt><dd>${t.credits_charged != null ? `${num(t.credits_charged)} (과금)` : `${num(t.credits_estimated)} (예상)`}${t.final && t.final.status !== 'failed' ? ` + 1080p 완성 ${t.final.credits_charged != null ? `${num(t.final.credits_charged)} (과금)` : `${num(t.final.credits_estimated)} (${t.final.credits_exact ? '예상' : '상한'})`}` : ''}</dd></div>
           <div><dt>생성 시각 · 소요</dt><dd>${fmtTime(t.created_at)}${t.finished_at ? ` · ${fmtSpan(t.created_at, t.finished_at)}` : ''}</dd></div>
           <div><dt>초안 버전</dt><dd>v${t.draft_version}</dd></div>
           <div><dt>Morphic 프로젝트</dt><dd>${esc(t.project_name)}</dd></div>
@@ -768,13 +770,14 @@ async function openGenerate(force = false) {
   const c = state.data.cut;
   const ui = cutUi();
   const draft = currentDraft(c, ui);
-  const resolution = ui.resolution || c.estimate.resolution;
-  const est = await run(() => api('GET', cutPath(`/estimate?resolution=${enc(resolution)}&seconds=${draft.seconds}`)));
+  const resolution = ui.draftMode ? '480p' : ui.resolution || c.estimate.resolution;
+  const est = await run(() => api('GET', cutPath(`/estimate?resolution=${enc(resolution)}&seconds=${draft.seconds}${ui.draftMode ? '&draft=true' : ''}`)));
   if (!est) return;
   const over = est.daily_limit && est.spent_today + est.total > est.daily_limit;
   dialog.className = '';
   dialog.innerHTML = `<form method="dialog" class="stack">
-    <h2 id="dialog-title">Morphic에서 생성</h2>
+    <h2 id="dialog-title">Morphic에서 생성${est.draft ? ' · 드래프트' : ''}</h2>
+    ${est.draft ? '<p class="note">480p 미리보기로 빠르게 만듭니다. 마음에 들면 테이크의 "1080p로 완성"으로 같은 영상을 1080p로 만듭니다(14일 안, 완성은 따로 과금).</p>' : ''}
     <p class="muted">${esc(c.scene)} ${c.label} · 초안 v${draft.version} · ${esc(est.model)} · ${est.resolution} · ${est.seconds}초 · 21:9</p>
     <div class="sum"><span>출력 영상 ${est.seconds}초</span><span>${num(est.output)}</span>
       <span>레퍼런스 영상 (최소 4초 과금)</span><span>${num(est.reference_video)}</span>
@@ -790,7 +793,7 @@ async function openGenerate(force = false) {
   dialog.onclose = async () => {
     if (dialog.returnValue !== 'go') return;
     try {
-      const result = await api('POST', cutPath('/generate'), { confirmed_credits: est.total, draft_version: draft.version, resolution: est.resolution, seconds: est.seconds, force_refs: force });
+      const result = await api('POST', cutPath('/generate'), { confirmed_credits: est.total, draft_version: draft.version, resolution: est.resolution, seconds: est.seconds, force_refs: force, draft_mode: !!est.draft });
       ui.sel = result.take.id;
       toast(`${result.take.id} 생성을 시작했습니다`);
       applyCut(result);
@@ -798,6 +801,41 @@ async function openGenerate(force = false) {
       if (error.data?.refs_changed) openGenerate(true);
       else toast(error.message, true);
     }
+  };
+}
+
+// 드래프트 1080p 완성 -------------------------------------------------------------
+function finalHtml(t) {
+  if (!t.draft) return '';
+  const f = t.final || {};
+  if (f.status === 'done') return `<p class="small dim">드래프트(480p)를 1080p로 완성했습니다. 이어보기·채택·내보내기는 1080p를 씁니다.${t.draft_url ? ` <a href="${esc(t.draft_url)}" target="_blank" rel="noopener">480p 드래프트 보기</a>` : ''}</p>`;
+  if (f.status === 'queued' || f.status === 'running') return `<p class="note run row"><i class="spin"></i>${esc(f.stage || '1080p 완성 중')} · ${fmtSpan(f.created_at)} 경과</p>`;
+  const failed = f.status === 'failed' ? `<p class="note fail">1080p 완성에 실패했습니다: ${esc(f.error || '')} 과금되지 않은 것으로 기록했습니다.</p>` : '';
+  if (!t.can_finalize) return failed || (t.status === 'done' ? '<p class="small dim">드래프트 · 1080p로 완성할 수 있는 기한이 지났습니다.</p>' : '');
+  const left = t.final_days_left != null ? ` · ${t.final_days_left}일 남음` : '';
+  return `${failed}<div class="row"><span class="status review">드래프트 480p</span><button class="btn primary" data-act="finalize" data-id="${esc(t.id)}">1080p로 완성${left}</button><span class="small dim">같은 영상을 1080p로 만듭니다. 완성은 따로 과금됩니다.</span></div>`;
+}
+
+async function openFinalize(takeId) {
+  const est = await run(() => api('GET', cutPath(`/takes/${enc(takeId)}/finalize`)));
+  if (!est) return;
+  const over = est.daily_limit && est.spent_today + est.total > est.daily_limit;
+  dialog.className = '';
+  dialog.innerHTML = `<form method="dialog" class="stack">
+    <h2 id="dialog-title">${esc(takeId)} 1080p로 완성</h2>
+    <p class="muted">드래프트(480p)와 같은 영상을 1080p로 만듭니다. ${est.seconds}초.</p>
+    <div class="sum"><span class="total">${est.exact ? '예상' : '최대'}</span><span class="total">${num(est.total)} 크레딧</span></div>
+    ${est.exact ? '' : '<p class="small muted">Morphic이 완성 단가를 미리 알려 주지 않아, 처음에는 1080p로 새로 생성하는 값(초당 85)을 상한으로 보냅니다. 실제 청구는 이보다 적을 수 있고, 넘으면 Morphic이 과금 없이 거절합니다. 한 번 완성하면 실제 단가로 예상합니다.</p>'}
+    <p class="small muted">오늘 사용 ${num(est.spent_today)}${est.daily_limit ? ` / 한도 ${num(est.daily_limit)}` : ''} 크레딧</p>
+    ${over ? '<p class="note fail">하루 한도를 넘어 완성할 수 없습니다.</p>' : ''}
+    <div class="row end"><button class="btn" value="cancel">취소</button>
+      <button class="btn primary" value="go"${over ? ' disabled' : ''}>${est.exact ? '' : '최대 '}${num(est.total)} 크레딧으로 완성</button></div></form>`;
+  dialog.returnValue = '';
+  dialog.showModal();
+  dialog.onclose = async () => {
+    if (dialog.returnValue !== 'go') return;
+    const result = await run(() => api('POST', cutPath(`/takes/${enc(takeId)}/finalize`), { confirmed_credits: est.total }), `${takeId} 1080p 완성을 시작했습니다`);
+    if (result) applyCut(result.cut);
   };
 }
 
@@ -1019,6 +1057,7 @@ const actions = {
     if (data) { dialog.close(); applyCut(data); }
   },
   'dialog-close': () => dialog.close(),
+  finalize: (el) => openFinalize(el.dataset.id),
   'scenario-open': () => openScenario(),
   'scenario-save': async () => {
     const code = state.data.code;
@@ -1095,6 +1134,7 @@ const changes = {
   mode: async (el) => applyCut(await run(() => api('PUT', cutPath('/mode'), { mode: el.value }))),
   resolution: (el) => { cutUi().resolution = el.value; ensureEstimate(); },
   newconv: (el) => { cutUi().newConversation = el.checked; },
+  draftmode: (el) => { const ui = cutUi(); ui.draftMode = el.checked; ui.estKey = null; ensureEstimate(); renderCut(); },
   'scenario-file': async (el) => {
     const file = el.files?.[0];
     if (!file) return;

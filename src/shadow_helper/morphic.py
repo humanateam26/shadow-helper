@@ -46,6 +46,17 @@ CONTENT_TYPES = {
 }
 
 
+def _started(data: dict[str, Any]) -> dict[str, Any]:
+    """생성·완성 시작 응답에서 생성 ID와 예상 크레딧을 꺼낸다."""
+    generation_id = data.get("generation_id")
+    if not generation_id:
+        ids = data.get("generation_ids") or [g.get("generation_id") for g in _first_list(data, "generations")]
+        generation_id = ids[0] if ids else None
+    if not generation_id:
+        raise MorphicError(f"생성은 요청했지만 생성 ID를 받지 못했습니다: {str(data)[:200]}")
+    return {"generation_id": generation_id, "estimated_credits": data.get("estimated_credits"), "raw": data}
+
+
 class MorphicError(RuntimeError):
     pass
 
@@ -375,10 +386,11 @@ class Morphic:
         max_credits: int,
         idempotency_key: str | None = None,
         with_audio: bool = True,
+        model: str = MODEL,
     ) -> dict[str, Any]:
         arguments: dict[str, Any] = {
             "prompt": to_morphic_tags(prompt),
-            "model_name": MODEL,
+            "model_name": model,
             "project_id": project_id,
             "duration_seconds": int(seconds),
             "resolution": resolution,
@@ -392,13 +404,22 @@ class Morphic:
         if video_asset_ids:
             arguments["reference_video_asset_ids"] = video_asset_ids
         data = await self.call("generate_video", arguments, read_timeout_s=120.0)
-        generation_id = data.get("generation_id")
-        if not generation_id:
-            ids = data.get("generation_ids") or [g.get("generation_id") for g in _first_list(data, "generations")]
-            generation_id = ids[0] if ids else None
-        if not generation_id:
-            raise MorphicError(f"생성은 요청했지만 생성 ID를 받지 못했습니다: {str(data)[:200]}")
-        return {"generation_id": generation_id, "estimated_credits": data.get("estimated_credits"), "raw": data}
+        return _started(data)
+
+    async def finalize_draft(self, *, asset_id: str, project_id: str, max_credits: int, idempotency_key: str | None = None) -> dict[str, Any]:
+        """Seedance 2.5 Draft로 만든 영상을 1080p로 완성한다. 드래프트는 그대로 두고 새 영상이 생긴다(14일 안에만)."""
+        data = await self.call(
+            "finalize_video_draft",
+            {
+                "video_asset_id": asset_id,
+                "project_id": project_id,
+                "resolution": "1080p",
+                "max_credits": max_credits,
+                "idempotency_key": idempotency_key or uuid.uuid4().hex,
+            },
+            read_timeout_s=120.0,
+        )
+        return _started(data)
 
     async def wait(self, generation_ids: list[str], wait_seconds: int = 30) -> list[dict[str, Any]]:
         data = await self.call(

@@ -10,7 +10,7 @@ import json
 import shutil
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote
@@ -392,7 +392,9 @@ class Service:
             length = videos[-1]["meta"]["duration"] if videos else 5
         return max(pricing.MIN_SECONDS, min(pricing.MAX_SECONDS, int(round(float(length)))))
 
-    def _estimate(self, record: dict[str, Any], resolution: str, seconds: int) -> dict[str, Any]:
+    def _estimate(self, record: dict[str, Any], resolution: str, seconds: int, *, draft: bool = False) -> dict[str, Any]:
+        if draft:
+            resolution = pricing.DRAFT_RESOLUTION
         refs = prompts.ordered_refs(record)
         durations = []
         for ref in refs:
@@ -400,7 +402,7 @@ class Service:
                 item = next(i for i in record["inputs"] if i["id"] == ref["input_id"])
                 durations.append(float((item.get("meta") or {}).get("duration") or seconds))
         result = pricing.estimate(resolution, seconds, durations)
-        result.update({"resolution": resolution, "seconds": seconds, "model": pricing.MODEL})
+        result.update({"resolution": resolution, "seconds": seconds, "model": pricing.MODEL_DRAFT if draft else pricing.MODEL, "draft": draft})
         return result
 
     def cut(self, scene: str, cut: int | str) -> dict[str, Any]:
@@ -422,6 +424,20 @@ class Service:
         for take in record["takes"]:
             take["picked"] = take["id"] in record["picked"]
             take["covers_text"] = structure.covers_text(record, take)
+            # 드래프트 테이크: 1080p로 완성할 수 있는지와 남은 날
+            take["final_days_left"] = None
+            if take.get("draft") and take.get("final_expires_at"):
+                try:
+                    left = datetime.fromisoformat(take["final_expires_at"]) - datetime.now().astimezone()
+                    take["final_days_left"] = max(0, left.days + (1 if left.seconds else 0)) if left.total_seconds() > 0 else 0
+                except ValueError:
+                    pass
+            final = take.get("final") or {}
+            take["can_finalize"] = bool(
+                take.get("draft") and take["status"] == "done" and take.get("asset_id") and final.get("status") not in ("queued", "running", "done") and take["final_days_left"] != 0
+            )
+            if take.get("draft_file"):
+                take["draft_url"] = _file_url(scene, label, take["draft_file"])
         for shot in record["shots"]:
             origin_cut, origin_label = structure.origin_of(record, shot)
             shot["own"] = origin_cut == record["cut"]
@@ -1406,12 +1422,23 @@ class Service:
                     continue
                 charged = take.get("credits_charged")
                 total += int(charged if charged is not None else take.get("credits_estimated") or 0)
+            # 드래프트 1080p 완성은 따로 과금된다. 완성을 시작한 날로 센다.
+            for take in record["takes"]:
+                final = take.get("final") or {}
+                try:
+                    started = datetime.fromisoformat(final["created_at"]).date()
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if started != today or final.get("status") in ("failed", "cancelled"):
+                    continue
+                charged = final.get("credits_charged")
+                total += int(charged if charged is not None else final.get("credits_estimated") or 0)
         return total
 
-    def estimate(self, scene: str, cut: int | str, resolution: str | None = None, seconds: int | None = None) -> dict[str, Any]:
+    def estimate(self, scene: str, cut: int | str, resolution: str | None = None, seconds: int | None = None, *, draft: bool = False) -> dict[str, Any]:
         record = self.store.load(scene, cut)
         try:
-            result = self._estimate(record, resolution or self.settings.get("default_resolution"), int(seconds or self._default_seconds(record)))
+            result = self._estimate(record, resolution or self.settings.get("default_resolution"), int(seconds or self._default_seconds(record)), draft=draft)
         except ValueError as error:
             raise ServiceError(str(error)) from error
         limit = int(self.settings.get("daily_credit_limit") or 0)
@@ -1428,8 +1455,12 @@ class Service:
         resolution: str | None = None,
         seconds: int | None = None,
         force_refs: bool = False,
+        draft_mode: bool = False,
     ) -> dict[str, Any]:
-        """Morphic에서 영상을 생성한다. 크레딧을 쓰므로 예상 크레딧을 확인한 값으로 받아야 실행한다."""
+        """Morphic에서 영상을 생성한다. 크레딧을 쓰므로 예상 크레딧을 확인한 값으로 받아야 실행한다.
+
+        draft_mode면 Seedance 2.5 Draft(480p 미리보기)로 만든다. 마음에 들면 14일 안에 finalize로 같은 영상을 1080p로 완성한다.
+        """
         project_id = self.settings.get("morphic_project_id")
         if not project_id:
             raise ServiceError("Morphic 프로젝트가 정해지지 않았습니다. 앱의 환경설정에서 본인 프로젝트를 골라 주세요.", 409)
@@ -1451,7 +1482,7 @@ class Service:
                 409,
                 refs_changed=True,
             )
-        estimate = self.estimate(scene, cut, resolution, seconds or draft.get("seconds"))
+        estimate = self.estimate(scene, cut, resolution, seconds or draft.get("seconds"), draft=draft_mode)
         if confirmed_credits is None or int(confirmed_credits) != estimate["total"]:
             raise ServiceError(
                 f"예상 크레딧은 {estimate['total']}입니다. 이 값을 확인한 뒤 confirmed_credits에 넣어 다시 요청해 주세요.",
@@ -1474,7 +1505,10 @@ class Service:
                 "prompt_ko": draft.get("prompt_ko", ""),
                 "instruction": draft.get("instruction", ""),
                 "mode": mode,
-                "model": pricing.MODEL,
+                "model": estimate["model"],
+                # 드래프트(480p 미리보기)면 14일 안에 1080p로 완성할 수 있다. 완성하면 final에 기록하고 file을 1080p로 바꾼다.
+                "draft": bool(draft_mode),
+                "final": None,
                 "resolution": estimate["resolution"],
                 "seconds": estimate["seconds"],
                 "aspect_ratio": morphic.ASPECT,
@@ -1539,6 +1573,7 @@ class Service:
                     video_asset_ids=video_ids,
                     max_credits=pricing.credit_cap(take["credits_estimated"]),
                     idempotency_key=take["idempotency_key"],
+                    model=take.get("model") or pricing.MODEL,
                 )
                 generation_id = started["generation_id"]
                 fields = {"generation_id": generation_id, "status": "running", "stage": "Morphic 생성 중"}
@@ -1576,6 +1611,13 @@ class Service:
                             "credits_charged": int(round(float(charged))) if charged is not None else None,
                             "meta": media.info(self.store.resolve(scene, cut, relative)),
                             "finished_at": now_iso(),
+                            # 드래프트를 1080p로 완성할 수 있는 기한. Morphic이 주면 그 값, 없으면 14일 뒤.
+                            "final_expires_at": (
+                                video.get("final_generation_expires_at")
+                                or (datetime.now().astimezone() + timedelta(days=pricing.DRAFT_FINAL_DAYS)).isoformat(timespec="seconds")
+                            )
+                            if take.get("draft")
+                            else None,
                         },
                     )
                     return
@@ -1587,6 +1629,144 @@ class Service:
                     await asyncio.sleep(self._poll)
         except Exception as error:
             self._patch_take(scene, cut, take_id, {"status": "failed", "stage": "실패", "error": str(error), "credits_charged": 0, "finished_at": now_iso()})
+            raise
+
+    # 드래프트 1080p 완성 -------------------------------------------------------------
+    def _final_target(self, record: dict[str, Any], take_id: str) -> dict[str, Any]:
+        take = next((t for t in record["takes"] if t["id"] == take_id), None)
+        if take is None:
+            raise ServiceError(f"없는 테이크입니다: {take_id}", 404)
+        if not take.get("draft"):
+            raise ServiceError(f"{take_id}는 드래프트로 만든 테이크가 아닙니다. 1080p 완성은 Seedance 2.5 Draft 테이크만 됩니다.", 409)
+        if take["status"] != "done" or not take.get("asset_id"):
+            raise ServiceError(f"{take_id}는 아직 생성이 끝나지 않았습니다.", 409)
+        final = take.get("final") or {}
+        if final.get("status") in RUNNING:
+            raise ServiceError(f"{take_id}는 이미 1080p로 완성하는 중입니다.", 409)
+        if final.get("status") == "done":
+            raise ServiceError(f"{take_id}는 이미 1080p로 완성했습니다.", 409)
+        expires = take.get("final_expires_at")
+        if expires:
+            try:
+                if datetime.fromisoformat(expires) < datetime.now().astimezone():
+                    raise ServiceError(f"{take_id}는 1080p로 완성할 수 있는 기한({expires[:10]})이 지났습니다. 새로 드래프트를 만들어야 합니다.", 409)
+            except ValueError:
+                pass
+        return take
+
+    def finalize_estimate(self, scene: str, cut: int | str, take_id: str) -> dict[str, Any]:
+        """드래프트를 1080p로 완성하는 예상 크레딧. 실제 단가를 아직 모르면 1080p 새 생성 단가를 상한으로 준다(exact=False)."""
+        take = self._final_target(self.store.load(scene, cut), take_id)
+        result = pricing.finalize_estimate(take["seconds"], float(self.settings.get("final_credits_per_second") or 0))
+        limit = int(self.settings.get("daily_credit_limit") or 0)
+        result.update({"take": take_id, "resolution": "1080p", "spent_today": self._spent_today(), "daily_limit": limit})
+        return result
+
+    async def start_finalize(self, scene: str, cut: int | str, take_id: str, *, confirmed_credits: int | None) -> dict[str, Any]:
+        """드래프트 테이크를 같은 영상의 1080p로 완성한다. 크레딧을 쓰므로 예상(또는 상한) 크레딧을 확인한 값으로 받아야 실행한다."""
+        record = self.store.load(scene, cut)
+        take = self._final_target(record, take_id)
+        estimate = self.finalize_estimate(scene, cut, take_id)
+        if confirmed_credits is None or int(confirmed_credits) != estimate["total"]:
+            word = "예상 크레딧" if estimate["exact"] else "최대 크레딧(실제 단가를 아직 몰라 1080p 새 생성 단가로 잡은 상한)"
+            raise ServiceError(f"{word}은 {estimate['total']}입니다. 이 값을 확인한 뒤 confirmed_credits에 넣어 다시 요청해 주세요.", 409, estimate=estimate)
+        limit = estimate["daily_limit"]
+        if limit and estimate["spent_today"] + estimate["total"] > limit:
+            raise ServiceError(f"하루 한도 {limit} 크레딧을 넘습니다 (오늘 사용 {estimate['spent_today']}, 이번 {estimate['total']}).", 409, estimate=estimate)
+        final = {
+            "status": "queued",
+            "stage": "완성 요청",
+            "created_at": now_iso(),
+            "generation_id": None,
+            "idempotency_key": uuid.uuid4().hex,
+            "credits_estimated": estimate["total"],
+            "credits_exact": estimate["exact"],
+            "max_credits": estimate["max_credits"],
+            "credits_charged": None,
+            "file": None,
+            "error": None,
+            "finished_at": None,
+        }
+        self._patch_take(scene, cut, take["id"], {"final": final})
+        activity = self._activity("generate", scene, cut, f"{take['id']} 1080p 완성")
+        self._spawn(activity, lambda: self._run_finalize(scene, cut, take["id"], activity))
+        return {"take": take["id"], "final": final, "cut": self.cut(scene, cut)}
+
+    def _patch_final(self, scene: str, cut: int | str, take_id: str, fields: dict[str, Any]) -> None:
+        def apply(data: dict[str, Any]) -> None:
+            take = next((t for t in data["takes"] if t["id"] == take_id), None)
+            if take is not None and isinstance(take.get("final"), dict):
+                take["final"].update(fields)
+
+        self.store.mutate(scene, cut, apply)
+
+    async def _run_finalize(self, scene: str, cut: int | str, take_id: str, activity: dict[str, Any]) -> None:
+        try:
+            take = next(t for t in self.store.load(scene, cut)["takes"] if t["id"] == take_id)
+            final = take["final"]
+            generation_id = final.get("generation_id")
+            if not generation_id:
+                activity["stage"] = "1080p 완성 요청"
+                started = await self.morphic.finalize_draft(
+                    asset_id=take["asset_id"], project_id=take["project_id"], max_credits=final["max_credits"], idempotency_key=final["idempotency_key"]
+                )
+                generation_id = started["generation_id"]
+                fields = {"generation_id": generation_id, "status": "running", "stage": "Morphic 1080p 완성 중"}
+                if started.get("estimated_credits") is not None:
+                    fields["credits_estimated"] = int(round(float(started["estimated_credits"])))
+                    fields["credits_exact"] = True
+                self._patch_final(scene, cut, take_id, fields)
+            activity["stage"] = "Morphic 1080p 완성 중"
+            deadline = time.monotonic() + 45 * 60
+            while True:
+                states = await self.morphic.wait([generation_id], wait_seconds=30)
+                state = states[0] if states else {"status": None}
+                status = morphic.STATUS_MAP.get(str(state.get("status")), "running")
+                if status == "done":
+                    video = next((a for a in state.get("assets") or [] if a.get("type") == "video"), None) or next(iter(state.get("assets") or []), None)
+                    if not video or not video.get("url"):
+                        raise morphic.MorphicError("완성은 끝났지만 결과 영상을 찾지 못했습니다.")
+                    relative = f"takes/{take_id}_1080p.mp4"
+                    await self.morphic.download(video["url"], self.store.resolve(scene, cut, relative))
+                    charged = state.get("credits_charged")
+                    if charged is None:
+                        try:
+                            charged = (await self.morphic.call("get_generation_status", {"generation_id": generation_id})).get("credits_charged")
+                        except Exception:
+                            charged = None
+                    charged = int(round(float(charged))) if charged is not None else None
+                    meta = media.info(self.store.resolve(scene, cut, relative))
+
+                    def apply(data: dict[str, Any]) -> None:
+                        item = next(t for t in data["takes"] if t["id"] == take_id)
+                        # 이어보기·채택·내보내기가 그대로 1080p를 쓰도록 테이크의 영상을 바꾸고 480p는 따로 남긴다.
+                        item["draft_file"], item["draft_meta"], item["draft_resolution"] = item.get("file"), item.get("meta"), item.get("resolution")
+                        item.update({"file": relative, "meta": meta, "resolution": "1080p"})
+                        item["final"].update(
+                            {
+                                "status": "done",
+                                "stage": "완료",
+                                "file": relative,
+                                "asset_id": video.get("id"),
+                                "studio_url": video.get("studio_url"),
+                                "credits_charged": charged,
+                                "finished_at": now_iso(),
+                            }
+                        )
+
+                    self.store.mutate(scene, cut, apply)
+                    if charged and take.get("seconds"):
+                        # 다음 완성부터는 실제 단가로 예상한다.
+                        self.settings.update({"final_credits_per_second": round(charged / float(take["seconds"]), 3)})
+                    return
+                if status in ("failed", "cancelled"):
+                    raise morphic.MorphicError(state.get("error_message") or ("완성이 취소되었습니다." if status == "cancelled" else "Morphic에서 1080p 완성에 실패했습니다."))
+                if time.monotonic() > deadline:
+                    raise morphic.MorphicError("45분이 지나도 1080p 완성이 끝나지 않았습니다. Morphic에서 상태를 확인해 주세요.")
+                if self._poll < 1:
+                    await asyncio.sleep(self._poll)
+        except Exception as error:
+            self._patch_final(scene, cut, take_id, {"status": "failed", "stage": "실패", "error": str(error), "credits_charged": 0, "finished_at": now_iso()})
             raise
 
     async def resume_pending(self) -> int:
@@ -1604,6 +1784,14 @@ class Service:
                 else:
                     self._patch_input(scene, label, item["id"], lambda i, _d: i.update({"status": "error", "error": "앱이 꺼지면서 중단되었습니다."}))
             for take in record["takes"]:
+                final = take.get("final") or {}
+                if final.get("status") in RUNNING:
+                    if final.get("generation_id"):
+                        activity = self._activity("generate", scene, label, f"{take['id']} 1080p 완성 (이어서 확인)")
+                        self._spawn(activity, lambda s=scene, c=label, t=take["id"], a=activity: self._run_finalize(s, c, t, a))
+                        resumed += 1
+                    else:
+                        self._patch_final(scene, label, take["id"], {"status": "failed", "stage": "실패", "error": "완성 요청 전에 앱이 꺼졌습니다. 과금되지 않았습니다.", "credits_charged": 0})
                 if take["status"] not in RUNNING:
                     continue
                 if take.get("generation_id"):
