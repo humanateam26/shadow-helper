@@ -19,7 +19,7 @@ import httpx
 
 from . import clis, d3d, media, mk, morphic, paths, pricing, prompts, scenario, structure
 from .settings import EFFORTS, Settings
-from .store import RUNNING, Store, cut_label, cut_number, now_iso, summarize
+from .store import RUNNING, Store, cut_label, cut_number, now_iso, summarize, take_credits
 
 FINAL = ("done", "failed", "cancelled")
 
@@ -2047,6 +2047,8 @@ class Service:
                 continue
             for take in record["takes"]:
                 state = "picked" if take["id"] in record["picked"] else take["status"]
+                spent = take_credits(take)
+                final = take.get("final") or {}
                 rows.append(
                     {
                         "scene": record["scene"],
@@ -2059,6 +2061,11 @@ class Service:
                         "seconds": take.get("seconds"),
                         "credits_charged": take.get("credits_charged"),
                         "credits_estimated": take.get("credits_estimated"),
+                        # 드래프트 1080p 완성은 따로 과금된다. total은 생성 + 완성(과금 끝난 것).
+                        "final_status": final.get("status"),
+                        "final_credits": spent["final"] or (spent["final_pending"] or None),
+                        "credits_total": spent["charged"],
+                        "credits_pending": spent["pending"],
                         "status": state,
                         "prompt_head": " ".join(take["prompt_en"].split())[:140],
                         "prompt_en": take["prompt_en"],
@@ -2073,8 +2080,9 @@ class Service:
             rows = [r for r in rows if needle in r["prompt_en"].lower()]
         # 같은 초에 만든 테이크도 나중 것이 위로 오게 한다.
         rows.sort(key=lambda r: (r["created_at"], r["scene"], r["cut"], int(r["take"][1:] or 0)), reverse=True)
-        charged = sum(int(r["credits_charged"] or 0) for r in rows if r["status"] not in RUNNING)
-        pending = sum(int(r["credits_estimated"] or 0) for r in rows if r["status"] in RUNNING)
+        # 생성과 드래프트 1080p 완성을 함께 센다(전에는 완성이 빠져 화면 위 "오늘"과 달랐다).
+        charged = sum(r["credits_total"] for r in rows)
+        pending = sum(r["credits_pending"] for r in rows)
         picked = sum(1 for r in rows if r["status"] == "picked")
         for row in rows:
             row.pop("prompt_en")
@@ -2084,6 +2092,7 @@ class Service:
                 "count": len(rows),
                 "by_mode": {m: sum(1 for r in rows if r["mode"] == m) for m in ("v2v", "i2v")},
                 "credits_charged": charged,
+                "credits_final": sum(int(r["final_credits"] or 0) for r in rows if r["final_status"] == "done"),
                 "credits_pending": pending,
                 "picked": picked,
                 "failed": sum(1 for r in rows if r["status"] == "failed"),

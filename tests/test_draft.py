@@ -147,3 +147,17 @@ async def test_the_cap_is_the_confirmed_amount_and_a_refusal_teaches_the_price(s
     request = list(service.morphic.generations.values())[-1]["request"]
     assert request["max_credits"] == 100, "상한은 확인한 금액 그대로 보낸다"
 
+
+
+async def test_history_counts_the_1080p_finish_too(service):
+    """전체 기록의 사용 크레딧에 드래프트 1080p 완성이 빠져 화면 위 "오늘"과 달랐다(2026-11-24, 5,027 차이)."""
+    take = await make_draft_take(service)
+    total = service.finalize_estimate("S12", 1, take["id"])["total"]
+    await service.start_finalize("S12", 1, take["id"], confirmed_credits=total)
+    await service.wait_idle()
+    log = service.log()
+    row = next(r for r in log["rows"] if r["take"] == take["id"])
+    assert (row["credits_charged"], row["final_credits"], row["credits_total"]) == (96, 240, 336)
+    assert log["summary"]["credits_charged"] == 336 and log["summary"]["credits_final"] == 240
+    assert log["summary"]["credits_charged"] == service._spent_today(), "전체 기록과 화면 위 오늘 사용량이 같다"
+    assert service.cut("S12", 1)["summary"]["credits"] == 336

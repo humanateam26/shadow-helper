@@ -544,7 +544,7 @@ function renderCut() {
   shell(['cut-head', 'cut-shots', 'cut-new', 'cut-takes', 'cut-inputs', 'cut-add', 'cut-materials']);
   renderShots(c);
   const s = c.summary;
-  const credits = c.takes.reduce((sum, t) => sum + (t.credits_charged || 0), 0);
+  const credits = c.takes.reduce((sum, t) => sum + (t.credits_charged || 0) + (t.final?.status === 'done' ? t.final.credits_charged || 0 : 0), 0);
   const running = c.activities.filter((a) => a.status === 'running');
 
   // 머리 ----------------------------------------------------------------------
@@ -655,10 +655,11 @@ function renderCut() {
     const list = [...c.takes].reverse().map((t) => {
       const picked = c.picked.includes(t.id);
       const chip = picked ? '<span class="status picked">채택</span>' : t.status === 'done' ? '' : `<span class="status ${t.status === 'failed' ? 'fail' : 'running'}">${TAKE_STATUS[t.status] || t.status}</span>`;
-      const charge = t.credits_charged ?? t.credits_estimated;
+      const finalDone = t.final?.status === 'done' ? t.final.credits_charged || 0 : 0;
+      const charge = (t.credits_charged ?? t.credits_estimated) + finalDone;
       return `<button type="button" class="take" data-act="take" data-id="${t.id}" aria-pressed="${ui.sel === t.id}">
         <span class="head"><span class="id">${t.id}</span><span class="dim">${fmtTime(t.created_at)}</span><span style="margin-left:auto">${chip}</span></span>
-        <span class="dim">${esc(t.covers_text)} · ${t.resolution} · ${t.seconds}초 · ${num(charge)} 크레딧${t.credits_charged == null ? ' (예상)' : ''}</span>
+        <span class="dim">${esc(t.covers_text)} · ${t.resolution} · ${t.seconds}초 · ${num(charge)} 크레딧${t.credits_charged == null ? ' (예상)' : ''}${finalDone ? ' (1080p 완성 포함)' : ''}</span>
         ${t.memo ? `<span class="small">${esc(t.memo)}</span>` : ''}</button>`;
     }).join('');
     const t = c.takes.find((x) => x.id === ui.sel);
@@ -872,13 +873,13 @@ function renderLog() {
     return `<tr><td class="nowrap">${esc(r.created_at.slice(0, 10))} ${fmtTime(r.created_at).slice(-5)}</td>
       <td class="nowrap"><a href="#/cut/${enc(r.scene)}/${cutNo}" class="mono">${esc(r.scene)} ${r.cut}</a></td><td class="mono">${r.take}</td>
       <td>${r.mode}</td><td class="nowrap">${r.resolution} · ${r.seconds}초</td>
-      <td class="num">${r.credits_charged != null ? num(r.credits_charged) : `${num(r.credits_estimated)} (예상)`}</td>
+      <td class="num">${r.credits_charged != null ? num(r.credits_charged) : `${num(r.credits_estimated)} (예상)`}${r.final_credits ? `<br><span class="small dim">+ 1080p 완성 ${num(r.final_credits)}${r.final_status === 'done' ? '' : ' (진행 중)'}</span>` : ''}</td>
       <td><span class="status ${cls}">${label}</span></td><td class="small muted">${esc(r.prompt_head)}</td></tr>`;
   }).join('');
   put('log-body', `<div class="page">
     <div class="stats">
       <div class="stat"><span class="dim">생성</span><b>${s.count}</b><span class="dim">v2v ${s.by_mode.v2v} · i2v ${s.by_mode.i2v}</span></div>
-      <div class="stat"><span class="dim">사용 크레딧</span><b>${num(s.credits_charged)}</b><span class="dim">${s.credits_pending ? `진행 중 예상 ${num(s.credits_pending)}` : '과금 완료 기준'}</span></div>
+      <div class="stat"><span class="dim">사용 크레딧</span><b>${num(s.credits_charged)}</b><span class="dim">${s.credits_final ? `1080p 완성 ${num(s.credits_final)} 포함 · ` : ''}${s.credits_pending ? `진행 중 예상 ${num(s.credits_pending)}` : '과금 완료 기준'}</span></div>
       <div class="stat"><span class="dim">채택</span><b>${s.picked}</b><span class="dim">${s.credits_per_pick != null ? `채택 1건당 ${num(s.credits_per_pick)} 크레딧` : '아직 없음'}</span></div>
       <div class="stat"><span class="dim">실패</span><b>${s.failed}</b><span class="dim">과금 없음으로 기록</span></div>
     </div>

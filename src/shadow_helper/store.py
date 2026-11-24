@@ -141,6 +141,29 @@ class Store:
 DERIVED_KINDS = ("anchor_upscaled", "anchor_clean", "blockout")
 
 
+def take_credits(take: dict[str, Any]) -> dict[str, Any]:
+    """테이크 하나가 쓴 크레딧: 생성 + 드래프트 1080p 완성. 과금이 끝난 것(charged)과 진행 중 예상(pending)을 나눈다.
+    실패·취소는 과금되지 않은 것으로 본다(앱이 0으로 기록한다)."""
+    charged = pending = 0
+    if take.get("status") in RUNNING:
+        pending += int(take.get("credits_estimated") or 0)
+    elif take.get("status") not in ("failed", "cancelled"):
+        charged += int(take.get("credits_charged") or 0)
+    final = take.get("final") or {}
+    final_charged = final_pending = 0
+    if final.get("status") in RUNNING:
+        final_pending = int(final.get("credits_estimated") or 0)
+    elif final.get("status") == "done":
+        final_charged = int(final.get("credits_charged") or 0)
+    return {
+        "charged": charged + final_charged,
+        "pending": pending + final_pending,
+        "generation": charged,
+        "final": final_charged,
+        "final_pending": final_pending,
+    }
+
+
 def summarize(data: dict[str, Any], *, busy: bool = False) -> dict[str, Any]:
     """씬 보드 카드에 쓰는 요약. busy는 이 컷의 초안 작성 같은 진행 중 작업이 있는지."""
     inputs = data["inputs"]
@@ -201,6 +224,6 @@ def summarize(data: dict[str, Any], *, busy: bool = False) -> dict[str, Any]:
         "thumb_input": next(
             (item["id"] for item in inputs if item["kind"].startswith("anchor") and item.get("file")), None
         ),
-        "credits": sum(int(t.get("credits_charged") or 0) for t in takes),
+        "credits": sum(take_credits(t)["charged"] for t in takes),
         "updated_at": data.get("updated_at"),
     }

@@ -139,6 +139,7 @@ async def test_generate_requires_project_confirmed_credits_then_records_the_take
         "count": 2,
         "by_mode": {"v2v": 2, "i2v": 0},
         "credits_charged": 728,
+        "credits_final": 0,
         "credits_pending": 0,
         "picked": 1,
         "failed": 0,
