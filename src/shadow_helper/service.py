@@ -13,6 +13,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import quote
 
 import httpx
 
@@ -233,6 +234,83 @@ class Service:
         variations.sort(key=lambda v: order.index(v["id"]) if v["id"] in order else len(order))
         return variations
 
+    def _shot_thumb(self, record: dict[str, Any], label: str) -> str | None:
+        """샷을 대표하는 그림: 지금 쓰는 앵커샷, 없으면 가장 나중에 들어온 앵커샷."""
+        anchors = [
+            i for i in record["inputs"]
+            if i.get("shot") == label and i["kind"] in prompts.ANCHOR_KINDS and i.get("file") and i.get("status") == "ready"
+        ]
+        best = next((i for i in reversed(anchors) if i.get("use")), anchors[-1] if anchors else None)
+        return _file_url(record["scene"], record["label"], best["file"]) if best else None
+
+    async def scene_shots(self, scene: str) -> dict[str, Any]:
+        """씬의 컷과 샷을 그림과 함께 준다. 다른 컷의 샷을 가져올 때 보고 고르기 위한 목록이다."""
+        records = {c["cut"]: c for c in self.store.list_cuts(scene)}
+        remote_cuts: list[dict[str, Any]] = []
+        if self.settings.get("mk_url"):
+            try:
+                remote_cuts = ((await self._mk_scene(scene)) or {}).get("cuts", [])
+            except (mk.MkError, ServiceError):
+                remote_cuts = []
+        by_number = {int(c["number"]): c for c in remote_cuts}
+        cuts = []
+        for number in sorted(set(by_number) | set(records)):
+            record, remote = records.get(number), by_number.get(number)
+            shots = []
+            if remote:
+                for variation in self._ordered_variations(remote):
+                    label = self._shot_label(variation)
+                    own = next((s for s in record["shots"] if structure.is_own(record, s) and structure.origin_of(record, s)[1] == label), None) if record else None
+                    local = self._shot_thumb(record, own["label"]) if own else None
+                    shots.append(
+                        {
+                            "label": label,
+                            # 아직 자료를 받지 않은 컷은 master-keyframe에서 그림만 받아 보여 준다.
+                            "thumb_url": local or f"/api/scenes/{scene}/cuts/{number}/thumb?shot={quote(label)}",
+                            "seconds": variation.get("runtime_seconds"),
+                            "shot_size": variation.get("shot_size"),
+                        }
+                    )
+            elif record:
+                for shot in record["shots"]:
+                    if structure.is_own(record, shot):
+                        shots.append({"label": shot["label"], "thumb_url": self._shot_thumb(record, shot["label"]), "seconds": shot.get("runtime_seconds"), "shot_size": shot.get("shot_size")})
+            if shots:
+                title = (record or {}).get("title") or (remote or {}).get("title") or ""
+                cuts.append({"cut": number, "label": cut_label(number), "title": title, "shots": shots})
+        return {"scene": scene, "cuts": cuts}
+
+    async def shot_thumb(self, scene: str, cut: int | str, label: str) -> Path:
+        """아직 자료를 받지 않은 컷의 앵커샷 그림을 master-keyframe에서 받아 온다. 한 번 받은 것은 작업 폴더에 둔다."""
+        number = cut_number(cut)
+        try:
+            detail = await self._mk_scene(scene)
+        except mk.MkError as error:
+            raise ServiceError(str(error), 502) from error
+        remote = next((c for c in (detail or {}).get("cuts", []) if int(c["number"]) == number), None)
+        variation = next((v for v in (remote or {}).get("variations", []) if self._shot_label(v) == label), None)
+        if variation is None:
+            raise ServiceError(f"master-keyframe에 {scene} {cut_label(number)} 샷 {label}이 없습니다.", 404)
+        client = self._mk()
+        try:
+            artifact_id, _ = mk.pick_anchor(await client.variation_resources(variation["id"]))
+            if not artifact_id:
+                raise ServiceError("이 샷에는 아직 앵커샷이 없습니다.", 404)
+            folder = Path(self.settings.get("work_dir")) / "cache" / "thumbs"
+            stem = paths.safe_name(f"{scene}_{cut_label(number)}_{label}_{artifact_id}")
+            cached = next(iter(folder.glob(f"{stem}.*")), None) if folder.is_dir() else None
+            if cached:
+                return cached
+            content, media_type = await client.artifact_preview(artifact_id)
+        except mk.MkError as error:
+            raise ServiceError(str(error), 502) from error
+        finally:
+            await client.aclose()
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / f"{stem}{media.EXT_FOR_TYPE.get(media_type, '.png')}"
+        target.write_bytes(content)
+        return target
+
     def _thumb_url(self, record: dict[str, Any], summary: dict[str, Any]) -> str | None:
         input_id = summary.get("thumb_input")
         if not input_id:
@@ -280,6 +358,8 @@ class Service:
         for shot in record["shots"]:
             origin_cut, origin_label = structure.origin_of(record, shot)
             shot["own"] = origin_cut == record["cut"]
+            shot["origin_cut"], shot["origin_label"] = origin_cut, origin_label
+            shot["thumb_url"] = self._shot_thumb(record, shot["label"])
             shot["manual"] = shot.get("origin") is None
             shot["from"] = None if shot["own"] else f"{structure.cut_code(origin_cut)} 샷 {origin_label}"
             shot["input_count"] = sum(1 for i in record["inputs"] if i.get("shot") == shot["label"])

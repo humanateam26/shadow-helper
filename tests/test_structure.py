@@ -172,3 +172,26 @@ def test_export_names_sort_in_story_order():
     assert names == ["C01AB", "C01C-C02A", "C02BC", "C02"]
     assert names[:3] == sorted(names[:3])
     assert prompts.excluded_shots({"shots": [{"label": "A", "use": False}, {"label": "B"}]}) == {"A"}
+
+
+def test_shots_of_other_cuts_are_shown_as_pictures_before_their_materials_are_fetched(service):
+    """다른 컷의 샷은 그림을 보고 고른다. 아직 자료를 받지 않은 컷은 master-keyframe에서 그림만 받아 온다."""
+    from fastapi.testclient import TestClient
+
+    from shadow_helper.api import create_app
+
+    with TestClient(create_app(service)) as client:
+        listing = client.get("/api/scenes/S12/shots").json()
+        assert [(c["label"], [s["label"] for s in c["shots"]]) for c in listing["cuts"]] == [("C01", ["A", "B", "C"]), ("C02", ["A"])]
+        thumb = listing["cuts"][1]["shots"][0]["thumb_url"]
+        assert thumb == "/api/scenes/S12/cuts/2/thumb?shot=A"
+        picture = client.get(thumb)
+        assert picture.status_code == 200 and picture.headers["content-type"] == "image/png"
+        cache = Path(service.settings.get("work_dir")) / "cache" / "thumbs"
+        assert len(list(cache.glob("S12_C02_A_*.png"))) == 1
+        assert client.get("/api/scenes/S12/cuts/2/thumb?shot=Z").status_code == 404
+
+        client.post("/api/cuts/S12/2/materials")
+        local = client.get("/api/scenes/S12/shots").json()["cuts"][1]["shots"][0]["thumb_url"]
+        assert local.startswith("/files/S12/C02/inputs/"), "자료를 받은 컷은 이 PC의 앵커샷을 보여 준다"
+        assert client.get("/api/cuts/S12/2").json()["shots"][0]["thumb_url"] == local

@@ -124,6 +124,16 @@ class MkClient:
     async def artifact_content(self, artifact_id: int) -> tuple[bytes, str]:
         return await self._bytes(f"/api/v1/artifacts/{artifact_id}/content")
 
+    async def artifact_preview(self, artifact_id: int) -> tuple[bytes, str]:
+        """고르는 화면에 보여 줄 작은 그림. 미리보기 경로가 없거나 그림이 아니면 원본을 받는다."""
+        try:
+            content, media_type = await self._bytes(f"/api/v1/artifacts/{artifact_id}/preview")
+            if media_type.startswith("image/"):
+                return content, media_type
+        except MkError:
+            pass
+        return await self.artifact_content(artifact_id)
+
     async def references(self, scene_code: str) -> dict[str, Any]:
         return await self._json(f"/api/v1/scenes/{scene_code}/references")
 

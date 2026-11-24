@@ -172,9 +172,29 @@ input[type="checkbox"], input[type="radio"] { width: 18px; height: 18px; accent-
 .versions { display: flex; flex-wrap: wrap; gap: 6px; }
 
 /* 샷 구성 */
-.shotlist { display: flex; flex-direction: column; gap: 6px; }
-.shotrow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--ground); }
-.shotrow.off { opacity: 0.6; }
+.shotstrip { display: flex; flex-wrap: wrap; gap: 12px; }
+.shotcard { width: 212px; max-width: 100%; display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--ground); }
+.shotcard .thumb { border: 0; padding: 0; width: 100%; font: inherit; color: var(--dim); cursor: pointer; }
+.shotcard .thumb[aria-pressed="true"] { box-shadow: inset 0 -3px 0 var(--accent); }
+.shotcard.off { border-style: dashed; }
+.shotcard.off .thumb img { opacity: 0.28; filter: grayscale(1); }
+.shotcard.off .cap b { color: var(--dim); text-decoration: line-through; }
+.shotcard .cap { display: flex; flex-direction: column; gap: 2px; padding: 8px 10px 4px; min-height: 48px; }
+.shotcard .tools { display: flex; align-items: center; gap: 4px; padding: 2px 6px 6px; }
+.shotcard .tools .btn { min-height: 28px; padding: 0 8px; background: none; border-color: transparent; color: var(--muted); }
+.shotcard .tools .btn:hover:not(:disabled) { border-color: var(--line); color: var(--text); }
+.shotcard .tools .btn:last-child { margin-left: auto; }
+.shotcard.add { border-style: dashed; background: none; }
+.shotcard.add .thumb { background: none; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; color: var(--muted); }
+.shotcard.add .thumb b { font-size: 26px; font-weight: 400; line-height: 1; }
+.shotcard.add .thumb:hover { color: var(--accent); }
+button.shotcard.pick { width: 176px; padding: 0; text-align: left; color: var(--text); font: inherit; cursor: pointer; }
+button.shotcard.pick:hover:not(:disabled) { border-color: var(--accent); }
+button.shotcard.pick:disabled { opacity: 0.45; cursor: not-allowed; }
+button.shotcard.pick .thumb { display: grid; }
+dialog.wide { width: min(1000px, calc(100vw - 32px)); }
+.picklist { display: flex; flex-direction: column; gap: 16px; max-height: 58vh; overflow: auto; padding-right: 4px; }
+.pickshots { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px; }
 .shotchips { display: flex; flex-wrap: wrap; gap: 4px; }
 .shotchip { font-family: var(--mono); font-size: 11px; padding: 1px 7px; border-radius: 4px; border: 1px solid var(--line); color: var(--dim); }
 .shotchip.on { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }

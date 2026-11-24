@@ -132,6 +132,14 @@ def create_app(service: Service) -> FastAPI:
     async def cuts(scene: str):
         return await service.cuts(scene)
 
+    @app.get("/api/scenes/{scene}/shots")
+    async def scene_shots(scene: str):
+        return await service.scene_shots(scene)
+
+    @app.get("/api/scenes/{scene}/cuts/{cut}/thumb")
+    async def shot_thumb(scene: str, cut: str, shot: str):
+        return FileResponse(await service.shot_thumb(scene, cut, shot), headers={"Cache-Control": "max-age=300"})
+
     @app.get("/api/scenes/{scene}/reel")
     async def reel(scene: str):
         return service.reel(scene)

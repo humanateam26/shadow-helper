@@ -396,50 +396,70 @@ function renderReel() {
 
 // 샷 구성 ------------------------------------------------------------------------
 // 한 번에 생성할 샷은 작업자가 정한다. master-keyframe의 컷·샷 구성은 출발점일 뿐이다.
-function renderShots(c, ui) {
+// 샷은 그림으로 보여 준다: 왼쪽부터 영상에 나오는 순서, 그림을 누르면 이번 생성에서 빼거나 넣는다.
+function renderShots(c) {
   const shots = c.shots;
-  const rows = shots.map((shot, index) => {
+  const included = shots.filter((x) => x.use !== false);
+  let nth = 0;
+  const cards = shots.map((shot, index) => {
     const use = shot.use !== false;
-    const badge = shot.manual ? '<span class="tagchip off">직접 추가</span>' : shot.from ? `<span class="tagchip">${esc(shot.from)}에서 가져옴</span>` : '';
-    const info = [shot.shot_size, shot.runtime_seconds && `${shot.runtime_seconds}초`, `입력 ${shot.input_count}개`, shot.note].filter(Boolean).map(esc).join(' · ');
-    return `<li class="shotrow${use ? '' : ' off'}">
-      <label class="check"><input type="checkbox" data-change="shot-use" data-label="${esc(shot.label)}"${use ? ' checked' : ''}>이번 생성에 포함</label>
-      <span class="mono" style="font-size:15px">${esc(shot.label)}</span>${badge}<span class="dim">${info}</span>
-      <span class="row" style="margin-left:auto;gap:6px">
-        <button type="button" class="btn sm" data-act="shot-move" data-label="${esc(shot.label)}" data-dir="-1" aria-label="샷 ${esc(shot.label)} 앞으로"${index === 0 ? ' disabled' : ''}>앞으로</button>
-        <button type="button" class="btn sm" data-act="shot-move" data-label="${esc(shot.label)}" data-dir="1" aria-label="샷 ${esc(shot.label)} 뒤로"${index === shots.length - 1 ? ' disabled' : ''}>뒤로</button>
-        <button type="button" class="btn sm danger" data-act="shot-remove" data-label="${esc(shot.label)}">지우기</button>
-      </span></li>`;
+    if (use) nth += 1;
+    const label = esc(shot.label);
+    const where = shot.manual ? '직접 추가' : shot.from ? `${shot.from}에서 가져옴` : '';
+    const info = [where, shot.shot_size, shot.runtime_seconds && `${shot.runtime_seconds}초`, shot.note].filter(Boolean).map(esc).join(' · ');
+    return `<li class="shotcard${use ? '' : ' off'}">
+      <button type="button" class="thumb" data-act="shot-toggle" data-label="${label}" aria-pressed="${use}" title="${use ? '눌러서 이번 생성에서 빼기' : '눌러서 이번 생성에 넣기'}" aria-label="샷 ${label}: ${use ? '이번 생성에서 빼기' : '이번 생성에 넣기'}">
+        ${shot.thumb_url ? `<img src="${esc(shot.thumb_url)}" alt="" loading="lazy">` : '<span>앵커샷 없음</span>'}
+        <span class="tag">${use ? `${nth}번째` : '이번엔 뺌'}</span>
+      </button>
+      <div class="cap"><b class="mono">${label}</b><span class="dim">${info}</span></div>
+      <div class="tools">
+        <button type="button" class="btn sm" data-act="shot-move" data-label="${label}" data-dir="-1" title="앞으로" aria-label="샷 ${label} 앞으로"${index === 0 ? ' disabled' : ''}>◀</button>
+        <button type="button" class="btn sm" data-act="shot-move" data-label="${label}" data-dir="1" title="뒤로" aria-label="샷 ${label} 뒤로"${index === shots.length - 1 ? ' disabled' : ''}>▶</button>
+        <button type="button" class="btn sm" data-act="shot-pick" data-replace="${label}" title="다른 컷의 앵커샷을 빌려 쓰기">앵커 바꾸기</button>
+        <button type="button" class="btn sm danger" data-act="shot-remove" data-label="${label}" title="이 구성에서 지우기" aria-label="샷 ${label} 지우기">✕</button>
+      </div></li>`;
   }).join('');
-  const others = (state.data.sceneCuts || []).filter((x) => x.shots.length);
-  if (!others.some((x) => String(x.cut) === String(ui.fromCut))) ui.fromCut = (others.find((x) => x.cut !== c.cut) || others[0] || {}).cut ?? '';
-  const from = others.find((x) => String(x.cut) === String(ui.fromCut));
-  const importer = others.length
-    ? `<form class="sub" data-submit="shot-import"><span class="label">다른 컷에서 가져오기</span>
-        <div class="row">
-          <select name="from_cut" aria-label="가져올 컷" class="w-m" data-change="shot-from">${others.map((x) => `<option value="${x.cut}"${String(x.cut) === String(ui.fromCut) ? ' selected' : ''}>${x.label}${x.title ? ` · ${esc(x.title)}` : ''}</option>`).join('')}</select>
-          <select name="from_shot" aria-label="가져올 샷" class="w-s">${(from?.shots || []).map((x) => `<option value="${esc(x.label)}">샷 ${esc(x.label)}</option>`).join('')}</select>
-          <select name="replace" aria-label="쓰는 방법" style="flex:1 1 220px">
-            <option value="">새 샷으로 뒤에 붙이기 (컷을 넘는 멀티컷)</option>
-            ${shots.map((x) => `<option value="${esc(x.label)}">이 컷 샷 ${esc(x.label)}의 앵커샷으로 쓰기</option>`).join('')}
-          </select>
-          <button class="btn sm">가져오기</button>
-        </div>
-        <p class="dim">붙이면 그 샷의 앵커샷·영상·전처리 결과·콘티가 함께 옵니다. 앵커샷으로 쓰면 구성은 그대로 두고 앵커샷만 바뀝니다.</p></form>`
-    : '<p class="dim">다른 컷에서 샷을 가져오려면 master-keyframe이 연결돼 있거나, 그 컷의 자료를 먼저 받아 두어야 합니다.</p>';
-  put('cut-shots', `<div class="page" style="padding-bottom:0"><section class="panel" aria-label="샷 구성">
-    <header><h2>샷 구성</h2><span class="muted small">한 번에 생성할 샷입니다. master-keyframe의 구성은 출발점이고, 자유롭게 바꿀 수 있습니다.</span></header>
-    ${shots.length ? `<ul class="shotlist">${rows}</ul>
-      <p class="small">지금 구성으로 생성하면 담기는 샷: <strong>${esc(c.next_covers || '없음')}</strong> <span class="dim">· 테이크는 담은 샷을 기록하고, 샷이 겹치지 않는 테이크는 함께 채택할 수 있습니다.</span></p>`
-      : '<p class="dim">아직 샷이 없습니다. 자료를 가져오거나 아래에서 샷을 추가하세요. 샷 없이 파일만 넣어 만들면 컷 전체를 담은 테이크로 기록합니다.</p>'}
-    <div class="cols">${importer}
-      <form class="sub" data-submit="shot-add"><span class="label">콘티에 없는 샷 추가</span>
-        <div class="row"><input type="text" name="label" aria-label="샷 이름" placeholder="인서트" class="w-s" required><input type="text" name="note" aria-label="메모 (선택)" placeholder="메모 (선택) — 프롬프트 작성에 전달됩니다" style="flex:1 1 200px"><button class="btn sm">추가</button></div>
-        <p class="dim">추가한 뒤 아래 "이 PC의 파일 추가"에서 샷 이름을 적어 앵커샷이나 영상을 넣습니다.</p></form>
-    </div>
+  const add = `<li class="shotcard add"><button type="button" class="thumb" data-act="shot-pick" data-replace=""><b>＋</b><span>샷 붙이기</span></button>
+    <div class="cap"><span class="dim">다른 컷의 샷을 이어 붙이거나, 콘티에 없는 샷을 넣습니다</span></div></li>`;
+  const kind = included.length > 1 ? `멀티컷 · ${included.length}샷` : included.length === 1 ? '싱글컷' : '담을 샷 없음';
+  put('cut-shots', `<div class="page" style="padding-bottom:0"><section class="panel" aria-label="이번에 생성할 샷">
+    <header><h2>이번에 생성할 샷</h2><span class="status ${included.length ? 'review' : 'idle'}">${kind}</span>${c.next_covers ? `<span class="mono small">${esc(c.next_covers)}</span>` : ''}</header>
+    <ul class="shotstrip">${cards}${add}</ul>
+    <p class="dim">왼쪽부터 영상에 나오는 순서입니다. 그림을 누르면 이번 생성에서 빼거나 다시 넣습니다. master-keyframe의 구성은 출발점이고, 여기서 바꾼 구성은 자료를 다시 가져와도 유지됩니다.</p>
   </section></div>`);
 }
 
+// 다른 컷의 샷을 그림으로 보고 고른다. replace가 있으면 그 샷의 앵커샷만 바꾼다.
+async function openShotPicker(replace) {
+  const c = state.data.cut;
+  const found = await run(() => api('GET', `/api/scenes/${enc(c.scene)}/shots`));
+  if (!found) return;
+  const have = new Set(c.shots.map((x) => `${x.origin_cut}:${x.origin_label}`));
+  const rows = found.cuts.map((x) => `<div><div class="row"><b class="mono">${x.label}</b><span class="muted small">${esc(x.title)}</span>${x.cut === c.cut ? '<span class="dim">이 컷</span>' : ''}</div>
+    <div class="pickshots">${x.shots.map((shot) => {
+      const used = !replace && have.has(`${x.cut}:${shot.label}`);
+      const info = [shot.shot_size, shot.seconds && `${shot.seconds}초`].filter(Boolean).map(esc).join(' · ');
+      return `<button type="button" class="shotcard pick" data-act="shot-import" data-cut="${x.cut}" data-shot="${esc(shot.label)}" data-replace="${esc(replace)}"${used ? ' disabled' : ''}>
+        <span class="thumb">${shot.thumb_url ? `<img src="${esc(shot.thumb_url)}" alt="" loading="lazy">` : '<span>앵커샷 없음</span>'}${used ? '<span class="tag">이미 있음</span>' : ''}</span>
+        <span class="cap"><b class="mono">샷 ${esc(shot.label)}</b><span class="dim">${info}</span></span></button>`;
+    }).join('')}</div></div>`).join('');
+  dialog.className = 'wide';
+  dialog.innerHTML = `<div class="stack">
+    <div class="row" style="justify-content:space-between"><h2 id="dialog-title">${replace ? `샷 ${esc(replace)}의 앵커샷 바꾸기` : '샷 붙이기'}</h2><button type="button" class="btn sm" data-act="dialog-close">닫기</button></div>
+    <p class="muted small">${replace
+      ? `고른 샷의 앵커샷을 가져와 샷 ${esc(replace)}의 앵커샷으로 씁니다. 샷 구성과 콘티는 그대로입니다.`
+      : '고른 샷이 맨 뒤에 붙습니다. 앵커샷, 영상, 전처리 결과, 콘티가 함께 옵니다. 붙인 뒤 ◀ ▶로 순서를 바꿉니다.'}</p>
+    <div class="picklist">${rows || '<p class="empty">가져올 샷이 없습니다. master-keyframe이 연결돼 있거나, 다른 컷의 자료를 먼저 받아 두어야 합니다.</p>'}</div>
+    ${replace ? '' : `<form class="sub" data-submit="shot-add"><span class="label">콘티에 없는 샷 넣기</span>
+      <div class="row"><input type="text" name="label" aria-label="샷 이름" placeholder="인서트" class="w-s" required><input type="text" name="note" aria-label="메모 (선택)" placeholder="메모 (선택) — 프롬프트 작성에 전달됩니다" style="flex:1 1 200px"><button class="btn sm">넣기</button></div>
+      <p class="dim">넣은 뒤 아래 "이 PC의 파일 추가"에서 샷 이름을 적어 앵커샷이나 영상을 올립니다.</p></form>`}
+  </div>`;
+  dialog.onclose = null;
+  dialog.showModal();
+}
+
+// 컷 --------------------------------------------------------------------------
 // 컷 --------------------------------------------------------------------------
 const cutKey = () => `${state.route.scene}/${state.route.cut}`;
 const cutPath = (tail = '') => `/api/cuts/${enc(state.route.scene)}/${enc(state.route.cut)}${tail}`;
@@ -450,10 +470,6 @@ async function loadCut(first, route) {
   const cut = await api('GET', `/api/cuts/${enc(route.scene)}/${enc(route.cut)}`);
   if (route !== state.route) return;
   state.data.cut = cut;
-  if (first) {
-    // 다른 컷에서 샷을 가져올 때 고를 목록. 늦게 와도 화면은 먼저 그린다.
-    api('GET', `/api/scenes/${enc(route.scene)}/cuts`).then((found) => { if (route === state.route) { state.data.sceneCuts = found.cuts; renderCut(); } }).catch(() => {});
-  }
   renderCut();
   ensureEstimate();
 }
@@ -492,7 +508,7 @@ function renderCut() {
   const c = state.data.cut;
   const ui = cutUi();
   shell(['cut-head', 'cut-shots', 'cut-new', 'cut-takes', 'cut-inputs', 'cut-add', 'cut-materials']);
-  renderShots(c, ui);
+  renderShots(c);
   const s = c.summary;
   const credits = c.takes.reduce((sum, t) => sum + (t.credits_charged || 0), 0);
   const running = c.activities.filter((a) => a.status === 'running');
@@ -700,6 +716,7 @@ async function openGenerate(force = false) {
   const est = await run(() => api('GET', cutPath(`/estimate?resolution=${enc(resolution)}&seconds=${draft.seconds}`)));
   if (!est) return;
   const over = est.daily_limit && est.spent_today + est.total > est.daily_limit;
+  dialog.className = '';
   dialog.innerHTML = `<form method="dialog" class="stack">
     <h2 id="dialog-title">Morphic에서 생성</h2>
     <p class="muted">${esc(c.scene)} ${c.label} · 초안 v${draft.version} · ${esc(est.model)} · ${est.resolution} · ${est.seconds}초 · 21:9</p>
@@ -933,7 +950,18 @@ const actions = {
     [labels[at], labels[to]] = [labels[to], labels[at]];
     applyCut(await run(() => api('PUT', cutPath('/shots'), { order: labels })));
   },
-  'shot-remove': async (el) => applyCut(await run(() => api('PUT', cutPath('/shots'), { remove: el.dataset.label }), `샷 ${el.dataset.label}을 이 구성에서 지웠습니다. 다시 쓰려면 "다른 컷에서 가져오기"로 넣습니다`)),
+  'shot-toggle': async (el) => applyCut(await run(() => api('PUT', cutPath('/shots'), { use: { [el.dataset.label]: el.getAttribute('aria-pressed') !== 'true' } }))),
+  'shot-pick': (el) => openShotPicker(el.dataset.replace),
+  'shot-import': async (el) => {
+    const body = { from_cut: Number(el.dataset.cut), from_shot: el.dataset.shot, replace: el.dataset.replace || null };
+    const where = `C${String(body.from_cut).padStart(2, '0')} 샷 ${body.from_shot}`;
+    el.disabled = true;
+    const data = await run(() => api('POST', cutPath('/shots/import'), body), body.replace ? `샷 ${body.replace}의 앵커샷을 ${where}의 것으로 바꿨습니다` : `${where}을 뒤에 붙였습니다`);
+    el.disabled = false;
+    if (data) { dialog.close(); applyCut(data); }
+  },
+  'dialog-close': () => dialog.close(),
+  'shot-remove': async (el) => applyCut(await run(() => api('PUT', cutPath('/shots'), { remove: el.dataset.label }), `샷 ${el.dataset.label}을 이 구성에서 지웠습니다. 다시 쓰려면 "샷 붙이기"에서 고릅니다`)),
   prep: async (el) => applyCut(await run(() => api('POST', cutPath('/prep'), { operation: el.dataset.op, input_id: el.dataset.id }), '전처리를 시작했습니다')),
   'input-remove': async (el) => applyCut(await run(() => api('DELETE', cutPath(`/inputs/${el.dataset.id}`)), '입력을 지웠습니다')),
   // 씬 이어보기
@@ -997,8 +1025,6 @@ async function startDraft(fresh) {
 const changes = {
   mode: async (el) => applyCut(await run(() => api('PUT', cutPath('/mode'), { mode: el.value }))),
   resolution: (el) => { cutUi().resolution = el.value; ensureEstimate(); },
-  'shot-use': async (el) => applyCut(await run(() => api('PUT', cutPath('/shots'), { use: { [el.dataset.label]: el.checked } }))),
-  'shot-from': (el) => { cutUi().fromCut = el.value; el.blur(); renderCut(); },
   use: async (el) => applyCut(await run(() => api('PATCH', cutPath(`/inputs/${el.dataset.id}`), { use: el.checked }))),
   log: (el) => { state.ui.log[el.dataset.key] = el.value; loadLog(false); },
   setting: async (el) => {
@@ -1019,15 +1045,9 @@ const submits = {
     const scene = enc(form.scene.value.trim().toUpperCase());
     location.hash = form.cut.value ? `#/cut/${scene}/${Number(form.cut.value)}` : `#/scene/${scene}`;
   },
-  'shot-import': async (form) => {
-    const body = { from_cut: Number(form.from_cut.value), from_shot: form.from_shot.value, replace: form.replace.value || null };
-    const where = `C${String(body.from_cut).padStart(2, '0')} 샷 ${body.from_shot}`;
-    const data = await run(() => api('POST', cutPath('/shots/import'), body), body.replace ? `샷 ${body.replace}의 앵커샷을 ${where}의 것으로 바꿨습니다` : `${where}을 이 구성에 붙였습니다`);
-    if (data) { applyCut(data); api('GET', `/api/scenes/${enc(state.route.scene)}/cuts`).then((found) => { state.data.sceneCuts = found.cuts; }).catch(() => {}); }
-  },
   'shot-add': async (form) => {
     const data = await run(() => api('PUT', cutPath('/shots'), { add: form.label.value.trim(), note: form.note.value.trim() }), '샷을 추가했습니다');
-    if (data) { form.reset(); applyCut(data); }
+    if (data) { dialog.close(); applyCut(data); }
   },
   'add-file': async (form) => {
     const body = new FormData(form);
