@@ -260,11 +260,24 @@ async def test_length_and_characters_follow_the_shots_being_made(service):
     assert "- 매니저 (MANAGER)" in section and "소라" not in section
 
 
-def test_request_puts_acting_before_the_word_limit(service):
-    """Codex가 스킬의 900단어 상한을 지키느라 연기를 줄였다(2026-11-24). 요청문이 연기를 앞에 두고 줄일 곳을 정한다."""
+def test_request_drops_the_word_limit(service):
+    """Codex가 스킬의 900단어 상한을 지키느라 연기를 줄였다(2026-11-24). 상한을 없애고(2026-11-25) 대신 반복을 막는다."""
     request = service.brief("S12", 1)["request"]
-    assert "연기 묘사가 분량 상한보다 먼저다" in request and "멀티컷 1,600단어" in request
+    section = request.split("## 분량")[1].split("## 출력")[0]
+    assert "단어 수 상한은 없다" in section and "스킬의 분량 규칙(싱글컷·멀티컷 단어 수)은 따르지 않는다" in section
+    assert "1,600" not in section and "1,000단어" not in section
+    assert "반복하지 않는다" in section
     assert request.index("## 분량") < request.index("## 출력")
+
+
+def test_request_asks_for_a_detailed_timeline(service):
+    """작업자는 연기만큼 타임라인도 자세하길 원한다(2026-11-25). 스킬의 '동작은 대략적으로'를 넘어 시점을 촘촘히 적게 한다."""
+    request = service.brief("S12", 1)["request"]
+    section = request.split("## 분량")[1].split("## 출력")[0]
+    assert "타임라인도 연기만큼 자세히 쓴다" in section and "3초 넘게 시점이 비는 곳이 없게" in section
+    assert "Timeline의 카메라·초점 설명" not in section  # 넘칠 때 Timeline을 먼저 줄이라는 옛 지시가 남지 않았다
+    # 이어 가는 대화의 요청문에도 들어간다
+    assert "타임라인도 연기만큼 자세히 쓴다" in prompts.resume_request(request)
 
 
 async def test_props_and_backgrounds_come_in_switched_off(service):
