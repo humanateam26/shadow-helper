@@ -83,24 +83,91 @@ document.addEventListener('keydown', (event) => {
 }, true);
 for (const type of ['change', 'blur']) document.addEventListener(type, (event) => { if (event.target.tagName === 'SELECT') delete event.target.dataset.open; }, true);
 
+// 다시 그린 뒤에도 같은 요소를 찾을 수 있는 선택자. id가 없는 버튼·테이크 카드·링크·체크박스도
+// 동작을 나타내는 속성(data-*, name, href, 체크박스·라디오의 value)으로 찾는다.
+// 속성이 하나도 없으면(details의 summary 등) 부모의 선택자 아래로 찾는다.
+function focusSelector(target, root) {
+  if (target.id) return `#${CSS.escape(target.id)}`;
+  let sel = target.tagName.toLowerCase();
+  const own = [...target.attributes].filter((a) => a.name.startsWith('data-') || ['name', 'href'].includes(a.name)
+    || (a.name === 'value' && ['checkbox', 'radio'].includes(target.type)));
+  for (const a of own) sel += `[${a.name}="${CSS.escape(a.value)}"]`;
+  const parent = target.parentElement;
+  if (own.length || !parent || parent === root) return sel;
+  return `${focusSelector(parent, root)} > ${sel}`;
+}
+
+// 새 화면이 지금 화면과 쓰는 중인 칸의 글만 다른가. 칸에는 이미 그 글이 들어 있으니 다시 그릴 필요가 없다.
+// 비교할 때는 새 화면 쪽 칸의 글을 지금 화면 쪽의 처음 글(defaultValue)로 맞춘다.
+function onlyTypingChanged(el, html, active) {
+  const sel = focusSelector(active, el);
+  const tpl = document.createElement('template');
+  tpl.innerHTML = html;
+  let twin;
+  try { twin = tpl.content.querySelectorAll(sel)[[...el.querySelectorAll(sel)].indexOf(active)]; } catch { return false; }
+  if (!twin || twin.tagName !== active.tagName) return false;
+  if (active.tagName === 'TEXTAREA') twin.textContent = active.defaultValue;
+  else if (active.hasAttribute('value')) twin.setAttribute('value', active.getAttribute('value'));
+  else twin.removeAttribute('value');
+  const box = document.createElement('div');
+  box.append(tpl.content);
+  return box.innerHTML === el.innerHTML;
+}
+
 function put(id, html) {
   const el = document.getElementById(id);
   if (!el || state.cache[id] === html) return;
   const active = document.activeElement;
-  const inside = active && el.contains(active);
+  const inside = active && active !== el && el.contains(active);
   // 한글을 조합하는 중이거나 선택 상자가 열려 있을 수 있으면 건드리지 않는다. 다음 갱신 때 그린다.
   if (inside && (composing || selectMayBeOpen(active))) return;
-  const keep = inside && active.id ? { id: active.id, start: active.selectionStart, end: active.selectionEnd, scroll: active.scrollTop } : null;
+  // id 없는 글 입력칸은 값을 화면 상태에 따로 두지 않아서, 다시 그리면 쓰던 글이 지워진다. 칸을 떠난 뒤 그린다.
+  const textEntry = active?.tagName === 'TEXTAREA' || (active?.tagName === 'INPUT' && !['checkbox', 'radio', 'button', 'submit', 'file', 'range', 'color'].includes(active.type));
+  if (inside && textEntry && !active.id && !active.dataset.input) return;
+  // 쓰는 중인 글만 바뀌었으면 그대로 둔다. 다시 만들면 되돌리기(Ctrl+Z) 기록이 사라지고 같은 칸의 영상이 다시 로드된다.
+  if (inside && textEntry && onlyTypingChanged(el, html, active)) { state.cache[id] = html; return; }
+  // 스크롤해 둔 칸(프롬프트 박스, 테이크 띠 등)은 다시 그리면 맨 위로 돌아가므로 위치를 적어 두었다가 되돌린다.
+  const scrolled = [];
+  for (const box of el.querySelectorAll('*')) {
+    if (!box.scrollTop && !box.scrollLeft) continue;
+    const sel = focusSelector(box, el);
+    try { scrolled.push({ sel, index: [...el.querySelectorAll(sel)].indexOf(box), top: box.scrollTop, left: box.scrollLeft }); } catch { /* 만들 수 없는 선택자 */ }
+  }
+  let keep = null;
+  if (inside) {
+    const sel = focusSelector(active, el);
+    let index = 0;
+    try { index = [...el.querySelectorAll(sel)].indexOf(active); } catch { /* 만들 수 없는 선택자 */ }
+    keep = { sel, index, start: active.selectionStart, end: active.selectionEnd, scroll: active.scrollTop };
+  }
+  // 영상·이미지는 마크업이 같으면 원래 요소를 다시 끼운다. 새로 만들면 재생 위치가 처음으로 돌아가고 썸네일이 깜빡인다.
+  // 같은 작업 안에서 다시 끼우면 브라우저가 재생을 멈추지 않는다.
+  const media = new Map();
+  for (const m of el.querySelectorAll('video, img')) {
+    const list = media.get(m.outerHTML) || [];
+    list.push(m);
+    media.set(m.outerHTML, list);
+  }
   el.innerHTML = html;
   state.cache[id] = html;
-  if (keep) {
-    const again = document.getElementById(keep.id);
-    if (again) {
-      again.focus({ preventScroll: true });
-      try { again.setSelectionRange(keep.start, keep.end); } catch { /* 선택 범위가 없는 입력 */ }
-      again.scrollTop = keep.scroll;
-    }
+  for (const m of el.querySelectorAll('video, img')) {
+    const old = media.get(m.outerHTML)?.shift();
+    if (old) m.replaceWith(old);
   }
+  for (const s of scrolled) {
+    const box = el.querySelectorAll(s.sel)[s.index];
+    if (box) { box.scrollTop = s.top; box.scrollLeft = s.left; }
+  }
+  if (!keep) return;
+  let again = null;
+  try {
+    const found = el.querySelectorAll(keep.sel);
+    again = found[keep.index] || found[0] || null;
+  } catch { /* 만들 수 없는 선택자 */ }
+  if (!again) return;
+  again.focus({ preventScroll: true });
+  try { again.setSelectionRange(keep.start, keep.end); } catch { /* 선택 범위가 없는 입력 */ }
+  again.scrollTop = keep.scroll;
 }
 
 function shell(sections) {
