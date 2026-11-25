@@ -233,22 +233,26 @@ master-keyframe의 컷과 샷(variation) 구성은 출발점일 뿐입니다. �
 
 Morphic 공식 MCP(`https://mcp.morphic.com/mcp`)를 앱이 직접 부릅니다. 작업자마다 본인 계정으로 로그인합니다.
 
-Morphic 로그인은 앱을 **공개 주소의 JSON 문서(client metadata)** 로 식별합니다. 팀에서 한 번만 준비하면 됩니다.
+작업자는 환경설정에서 **"Morphic 로그인"만 누르면 됩니다.** 따로 넣을 주소는 없습니다.
+
+Morphic 로그인은 앱을 **공개 주소의 JSON 문서(client metadata)** 로 식별합니다. 팀이 올려 둔 문서의 주소가 앱에 기본값으로 들어 있습니다(`src/shadow_helper/settings.py`의 `MORPHIC_CLIENT_ID_URL_DEFAULT`).
+
+```
+https://gist.githack.com/cmgeugene/ee4ac253e1dd72cc8382bf88a975e986/raw/shadow-helper-client.json
+```
+
+이 문서는 공개 gist이고, gist를 JSON 형식으로 내주는 외부 중계 서비스(githack)를 거칩니다. 그 서비스가 멈추면 로그인이 안 됩니다. 팀 전체가 쓰기 전에 GitHub Pages나 회사 서버로 옮기는 편이 안전합니다.
+
+문서를 옮기거나 새로 만들 때(관리자만):
 
 1. [docs/morphic-client-metadata.example.json](docs/morphic-client-metadata.example.json)을 복사해 `client_id`를 그 파일이 올라갈 주소로 바꿉니다. 주소와 글자 하나까지 같아야 합니다.
 2. 누구나 https로 읽을 수 있고 **`Content-Type: application/json`으로 내주는 곳**에 올립니다(회사 웹사이트, GitHub Pages 등). 비밀 정보는 들어 있지 않습니다.
-3. 각 작업자가 환경설정의 "Morphic 로그인용 앱 등록 주소"에 그 주소를 넣고 "Morphic 로그인"을 누릅니다.
+3. `MORPHIC_CLIENT_ID_URL_DEFAULT`를 새 주소로 바꿔 배포합니다. 배포 전에 급히 바꿔야 하면 작업자가 환경설정의 "고급: Morphic 로그인용 앱 등록 주소"에 넣어도 됩니다(비워 두면 기본 주소를 씁니다). 주소가 바뀌면 작업자마다 한 번 다시 로그인해야 합니다.
 
 Morphic이 문서를 거절하는 경우(2026-11-24 확인):
 
 - gist의 raw 주소(`gist.githubusercontent.com`)는 `text/plain`으로 내주기 때문에 거절됩니다.
 - 문서 안의 `client_id`가 실제로 읽힌 주소와 다르면 거절됩니다.
-
-지금 올려 둔 문서는 공개 gist이고, 주소는 아래와 같습니다. gist를 JSON 형식으로 내주는 외부 중계 서비스(githack)를 거치므로, 그 서비스가 멈추면 로그인이 안 됩니다. 팀 전체가 쓰기 전에 GitHub Pages나 회사 서버로 옮기는 편이 안전합니다. 주소를 옮기면 작업자마다 한 번 다시 로그인해야 합니다.
-
-```
-https://gist.githack.com/cmgeugene/ee4ac253e1dd72cc8382bf88a975e986/raw/shadow-helper-client.json
-```
 
 포트를 8765가 아닌 값으로 바꿔 쓰면 문서의 `redirect_uris`도 같이 바꿔야 합니다.
 

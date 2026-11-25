@@ -53,7 +53,7 @@ class Service:
         self._mk_transport = mk_transport
         self._d3d_transport = d3d_transport
         self.morphic = morphic_client or morphic.Morphic(
-            lambda: self.settings.get("morphic_client_id_url"), lambda: self.port
+            self.settings.morphic_client_id_url, lambda: self.port
         )
         self._cli_runner = cli_runner or clis.run
         self._poll = poll_interval_s

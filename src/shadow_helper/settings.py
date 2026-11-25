@@ -21,6 +21,12 @@ EFFORTS = {
     "gemini": [],
 }
 
+# 팀이 올려 둔 Morphic 로그인용 앱 등록 문서(client metadata). 설정이 비어 있으면 이 주소를 쓴다.
+# 주소를 옮기면 여기만 바꾸면 되고, 작업자마다 한 번 다시 로그인해야 한다. (README "Morphic 연결")
+MORPHIC_CLIENT_ID_URL_DEFAULT = (
+    "https://gist.githack.com/cmgeugene/ee4ac253e1dd72cc8382bf88a975e986/raw/shadow-helper-client.json"
+)
+
 DEFAULTS: dict[str, Any] = {
     "cli": "claude",
     "models": {"claude": "", "codex": "", "gemini": ""},  # 빈 값이면 CLI 기본값
@@ -28,7 +34,7 @@ DEFAULTS: dict[str, Any] = {
     "skills": {"i2v": "seedance25-i2v", "v2v": "seedance25-v2v"},
     "morphic_project_id": "",
     "morphic_project_name": "",
-    "morphic_client_id_url": "",
+    "morphic_client_id_url": "",  # 비어 있으면 MORPHIC_CLIENT_ID_URL_DEFAULT
     "pending_project": None,  # 에이전트가 요청한 프로젝트 변경. 앱에서 확정해야 반영된다.
     "mk_url": "",
     "d3d_url": "",
@@ -85,7 +91,12 @@ class Settings:
         data["work_dir"] = str(self.work_dir())
         data["efforts_allowed"] = EFFORTS
         data["project_set"] = bool(data["morphic_project_id"])
+        data["morphic_client_id_url_default"] = MORPHIC_CLIENT_ID_URL_DEFAULT
         return data
+
+    def morphic_client_id_url(self) -> str:
+        """직접 넣은 주소가 있으면 그것을, 없으면 팀 기본 주소를 쓴다."""
+        return self.get("morphic_client_id_url") or MORPHIC_CLIENT_ID_URL_DEFAULT
 
     def get(self, key: str) -> Any:
         with self._lock:

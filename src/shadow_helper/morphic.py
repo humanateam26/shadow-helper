@@ -81,7 +81,7 @@ class NeedsLogin(MorphicError):
 class NotConfigured(MorphicError):
     def __init__(self) -> None:
         super().__init__(
-            "Morphic 연결 설정이 비어 있습니다. 환경설정의 'Morphic 클라이언트 ID 주소'를 채워 주세요. (README의 'Morphic 연결' 참고)"
+            "Morphic 연결 설정이 비어 있습니다. 환경설정의 'Morphic 로그인용 앱 등록 주소'를 확인해 주세요. (README의 'Morphic 연결' 참고)"
         )
 
 

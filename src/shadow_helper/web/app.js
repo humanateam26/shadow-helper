@@ -944,9 +944,11 @@ function renderSettings() {
   if (mo.logged_in) login = `<p class="row"><span class="dot ok"></span>Morphic 로그인됨${mo.demo ? ' (데모)' : ''}<button class="btn sm" data-act="morphic-logout">로그아웃</button></p>`;
   else if (mo.login_in_progress) login = `<p class="note run row"><i class="spin"></i>브라우저에서 Morphic 로그인을 마쳐 주세요.${mo.login_url ? ` 창이 안 열렸으면 <a href="${esc(mo.login_url)}" target="_blank" rel="noopener">여기</a>를 누르세요.` : ''}</p>`;
   else login = `<p class="row"><span class="dot bad"></span>Morphic에 로그인하지 않았습니다.<button class="btn sm primary" data-act="morphic-login"${mo.configured ? '' : ' disabled'}>Morphic 로그인</button></p>${mo.login_error ? `<p class="note fail">로그인 실패: ${esc(mo.login_error)}</p>` : ''}`;
-  const clientField = `<div class="field"><label for="client-url">Morphic 로그인용 앱 등록 주소 (client metadata URL)</label>
-    <input type="url" id="client-url" data-change="setting" data-key="morphic_client_id_url" value="${esc(st.morphic_client_id_url)}" placeholder="https://…/shadow-helper-client.json">
-    <span class="dim">Morphic은 앱을 이 주소의 공개 JSON 문서로 식별합니다. 팀에서 한 번 만들어 둔 주소를 넣으세요. 만드는 법은 README의 "Morphic 연결"에 있습니다.</span></div>`;
+  const customClient = Boolean(st.morphic_client_id_url);
+  const clientField = `<details class="sub"${customClient ? ' open' : ''}><summary class="dim">고급: Morphic 로그인용 앱 등록 주소${customClient ? ' (직접 넣은 주소 사용 중)' : ''}</summary>
+    <div class="field"><label for="client-url">앱 등록 주소 (client metadata URL)</label>
+    <input type="url" id="client-url" data-change="setting" data-key="morphic_client_id_url" value="${esc(st.morphic_client_id_url)}" placeholder="${esc(st.morphic_client_id_url_default)}">
+    <span class="dim">비워 두면 팀 기본 주소를 씁니다. 팀에서 주소를 옮겼다고 안내받았을 때만 바꾸세요. README의 "Morphic 연결" 참고.</span></div></details>`;
   const list = ui.projects
     ? ui.projects.length
       ? `<div class="projects" role="radiogroup" aria-label="Morphic 프로젝트">${ui.projects.map((p) => `<label><input type="radio" name="project" value="${esc(p.id)}" data-change="project-choose"${ui.chosen === p.id ? ' checked' : ''}>

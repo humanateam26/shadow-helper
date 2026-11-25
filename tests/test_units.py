@@ -238,3 +238,15 @@ def test_empty_work_dir_setting_means_the_default_folder(tmp_path, monkeypatch):
     monkeypatch.setattr(paths, "default_work_dir", lambda: tmp_path / "default-work")
     service = Service(Settings(tmp_path / "home" / "settings.json"))
     assert service.export_dir("S12") == tmp_path / "default-work" / "exports" / "S12"
+
+
+def test_morphic_login_works_without_entering_a_client_url(tmp_path):
+    from shadow_helper.settings import MORPHIC_CLIENT_ID_URL_DEFAULT, Settings
+
+    settings = Settings(tmp_path / "settings.json")
+    assert settings.morphic_client_id_url() == MORPHIC_CLIENT_ID_URL_DEFAULT
+    assert settings.all()["morphic_client_id_url_default"] == MORPHIC_CLIENT_ID_URL_DEFAULT
+    settings.update({"morphic_client_id_url": "https://example.com/client.json/"})
+    assert settings.morphic_client_id_url() == "https://example.com/client.json"
+    settings.update({"morphic_client_id_url": ""})
+    assert settings.morphic_client_id_url() == MORPHIC_CLIENT_ID_URL_DEFAULT

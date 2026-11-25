@@ -29,7 +29,6 @@ def build_service(port: int, demo: bool):
             "mk_url": "http://master-keyframe.demo",
             "d3d_url": "http://depth-your-3d.demo",
             "work_dir": str(home / "work"),
-            "morphic_client_id_url": "https://example.invalid/demo",
         }
     )
     return Service(
