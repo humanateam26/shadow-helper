@@ -959,8 +959,11 @@ function renderCut() {
     const prep = i.status !== 'ready' ? '' : i.kind.startsWith('anchor')
       ? `<button class="btn sm" data-act="prep" data-op="upscale" data-id="${i.id}">업스케일</button><button class="btn sm" data-act="prep" data-op="denoise" data-id="${i.id}">노이즈 제거</button>`
       : i.kind === 'previz' ? `<button class="btn sm" data-act="prep" data-op="blockout" data-id="${i.id}">블록아웃 변환</button>` : '';
+    const thumb = i.url && !isVideo
+      ? `<button type="button" class="thumb zoom" data-act="input-view" data-id="${i.id}" aria-label="${esc(i.title)} 크게 보기">${media}</button>`
+      : `<div class="thumb">${media}</div>`;
     return `<div class="tile${i.use ? '' : ' off'}">
-      <div class="thumb">${media}</div>
+      ${thumb}
       <div class="info">
         <span class="kind">${esc(i.label)}${i.source ? ` · ${esc(i.source)}` : ''}</span>
         <span class="name">${esc(i.title)}</span>
@@ -1364,6 +1367,8 @@ const actions = {
     if (data) { dialog.close(); applyCut(data); }
   },
   'dialog-close': () => dialog.close(),
+  'input-view': (el) => openViewer(el.dataset.id),
+  'viewer-step': (el) => stepViewer(Number(el.dataset.dir)),
   'scroll-top': () => window.scrollTo({ top: 0, behavior: 'smooth' }),
   'scroll-bottom': () => window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'smooth' }),
   finalize: (el) => openFinalize(el.dataset.id),
@@ -1452,6 +1457,53 @@ function confirmRemoveInput(id) {
     applyCut(await run(() => api('DELETE', cutPath(`/inputs/${id}`)), '입력을 지웠습니다'));
   };
 }
+
+// 입력 이미지 크게 보기. 헤더에서 내려받기·닫기, ←/→(또는 양옆 버튼)로 앞뒤 이미지로 넘긴다.
+// 넘기는 순서는 입력 칸에 보이는 순서이고, 영상 입력은 건너뛴다.
+const viewerItems = () => (state.data.cut?.inputs || []).filter((i) => i.url && i.kind !== 'previz' && i.kind !== 'blockout');
+
+function openViewer(id, focusDir = 0) {
+  const items = viewerItems();
+  const at = items.findIndex((i) => i.id === id);
+  if (at < 0) return;
+  const i = items[at];
+  const file = decodeURIComponent(i.url.split('/').pop().split('?')[0]);
+  const meta = metaText(i.meta);
+  const nav = (dir, label, icon, off) => `<button type="button" class="nav ${dir < 0 ? 'prev' : 'next'}" data-act="viewer-step" data-dir="${dir}" aria-label="${label}"${off ? ' disabled' : ''}>${icon}</button>`;
+  dialog.className = 'viewer';
+  dialog.dataset.view = id;
+  dialog.innerHTML = `<div class="viewer-head">
+      <div class="title"><span class="small muted">${esc(i.label)}${i.source ? ` · ${esc(i.source)}` : ''}</span><h2 id="dialog-title">${esc(i.title)}</h2></div>
+      <span class="dim mono small">${at + 1} / ${items.length}${meta ? ` · ${meta}` : ''}</span>
+      <div class="row tight"><a class="btn sm" href="${esc(i.url)}" download="${esc(file)}">다운로드</a><button type="button" class="btn sm" data-act="dialog-close">닫기</button></div>
+    </div>
+    <div class="viewer-stage">
+      <img src="${esc(i.url)}" alt="${esc(i.title)}">
+      ${items.length > 1 ? nav(-1, '이전 이미지', ICON.left, at === 0) + nav(1, '다음 이미지', ICON.right, at === items.length - 1) : ''}
+    </div>`;
+  dialog.onclose = () => { delete dialog.dataset.view; dialog.className = ''; };
+  if (!dialog.open) dialog.showModal();
+  // 양옆 버튼으로 넘겼으면 같은 버튼에 포커스를 돌려준다(끝에 닿아 꺼졌으면 닫기 버튼으로).
+  if (focusDir) (dialog.querySelector(`.nav[data-dir="${focusDir}"]:not(:disabled)`) || dialog.querySelector('[data-act="dialog-close"]')).focus();
+}
+
+function stepViewer(dir) {
+  const items = viewerItems();
+  const to = items.findIndex((i) => i.id === dialog.dataset.view) + dir;
+  if (to < 0 || to >= items.length) return;
+  openViewer(items[to].id, document.activeElement?.closest?.('.nav') ? dir : 0);
+}
+
+document.addEventListener('keydown', (event) => {
+  if (!dialog.open || dialog.className !== 'viewer' || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+  event.preventDefault();
+  stepViewer(event.key === 'ArrowRight' ? 1 : -1);
+});
+// 이미지 바깥(어두운 배경)을 누르면 닫는다.
+dialog.addEventListener('click', (event) => {
+  if (dialog.className === 'viewer' && (event.target === dialog || event.target.classList.contains('viewer-stage'))) dialog.close();
+});
 
 // 컷 화면 단축키: ←/→ 테이크 넘기기, Space 재생·멈춤, P 채택·해제. 입력칸이나 영상 조작 중에는 쓰지 않는다.
 document.addEventListener('keydown', (event) => {
