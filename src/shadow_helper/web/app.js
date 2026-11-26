@@ -209,7 +209,16 @@ function parseRoute() {
 }
 
 async function navigate() {
+  const before = state.route;
   state.route = parseRoute();
+  // 씬 보드 안에서 씬만 바꿀 때는 화면을 비우지 않는다. 왼쪽 씬 목록은 그대로 두고(스크롤 위치 포함) 오른쪽 컷 영역만 바꾼다.
+  if (before.page === 'board' && state.route.page === 'board' && state.cache.__shell === 'board') {
+    document.getElementById('board-main')?.setAttribute('aria-busy', 'true');
+    renderNav();
+    await refresh(true);
+    window.scrollTo(0, 0);
+    return;
+  }
   state.cache = {};
   state.data = {};
   view.innerHTML = '<div class="page"><p class="muted">불러오는 중…</p></div>';
@@ -297,7 +306,11 @@ async function loadBoard(first, route) {
 function renderBoard() {
   const d = state.data;
   const ui = (state.ui.board ||= { filter: 'all' });
-  shell(['board']);
+  // 보드 틀(왼쪽 씬 목록 · 오른쪽 컷 영역)은 한 번만 만든다. 다시 그릴 때는 각 칸의 안쪽만 바꿔서 씬 목록의 스크롤이 유지된다.
+  if (state.cache.__shell !== 'board') {
+    state.cache = { __shell: 'board' };
+    view.innerHTML = '<div class="board"><aside id="board-scenes" aria-label="씬 목록"></aside><div class="main" id="board-main"></div></div>';
+  }
   const mk = d.scenes.master_keyframe;
   const sceneList = d.scenes.scenes.map((s) => `
     <a class="scene" href="#/scene/${enc(s.code)}"${s.code === d.code ? ' aria-current="page"' : ''}>
@@ -360,14 +373,13 @@ function renderBoard() {
         : cuts.length ? '<p class="empty">이 상태에 해당하는 컷이 없습니다.</p>'
         : '<p class="empty">이 씬에는 아직 컷이 없습니다. master-keyframe에 없는 씬 코드라면 왼쪽에서 컷 번호까지 넣어 바로 열 수 있습니다.</p>'}`;
   }
-  put('board', `<div class="board">
-    <aside><div class="row" style="justify-content:space-between;padding:0 8px"><h3>씬</h3><span class="dim">master-keyframe 기준</span></div>
+  put('board-scenes', `<div class="row" style="justify-content:space-between;padding:0 8px"><h3>씬</h3><span class="dim">master-keyframe 기준</span></div>
       <div class="stack tight">${sceneList || '<p class="dim" style="padding:0 8px">없음</p>'}</div>
       <form class="sub" data-submit="open-cut"><span class="label">씬 또는 컷 바로 열기</span>
         <div class="row"><input type="text" name="scene" aria-label="씬 코드" placeholder="S17" class="w-s" required><input type="number" name="cut" aria-label="컷 번호 (비우면 씬 보드)" placeholder="컷 (선택)" min="1" class="w-s"></div>
-        <button class="btn sm">열기</button></form>
-    </aside>
-    <div class="main">${main}</div></div>`);
+        <button class="btn sm">열기</button></form>`);
+  put('board-main', main);
+  document.getElementById('board-main')?.removeAttribute('aria-busy');
 }
 
 // 씬 이어보기 -------------------------------------------------------------------
@@ -1646,6 +1658,10 @@ window.addEventListener('resize', updateJump);
 window.addEventListener('scroll', updateJump, { passive: true });
 setInterval(updateJump, 1000);
 
+// 씬 보드 왼쪽 씬 목록은 상단 바 바로 아래에 붙어 따로 스크롤된다. 상단 바는 좁은 화면에서 두 줄이 되므로 높이를 재서 넘긴다.
+const topBar = document.querySelector('.top');
+if (topBar) new ResizeObserver(() => document.documentElement.style.setProperty('--top-h', `${topBar.offsetHeight}px`)).observe(topBar);
+
 document.addEventListener('click', (event) => {
   const el = event.target.closest('[data-act]');
   if (el && !el.disabled && actions[el.dataset.act]) actions[el.dataset.act](el);
@@ -1689,7 +1705,10 @@ async function refresh(first = false) {
     await loaders[route.page](first, route);
   } catch (error) {
     console.error(error);
-    if (first && route === state.route) view.innerHTML = `<div class="page"><p class="note fail">${esc(error.message)}</p><p><a href="#/">씬 보드로</a></p></div>`;
+    if (first && route === state.route) {
+      state.cache = {}; // 보드 틀이 지워졌으니 다음에 다시 만들게 한다
+      view.innerHTML = `<div class="page"><p class="note fail">${esc(error.message)}</p><p><a href="#/">씬 보드로</a></p></div>`;
+    }
   } finally {
     busy = false;
   }
