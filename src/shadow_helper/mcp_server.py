@@ -205,7 +205,7 @@ def _cut_view(data: dict[str, Any], *, prompts: bool = False) -> dict[str, Any]:
             view["latest_draft"]["conversation_note"] = latest["conversation_note"]
     conversation = data.get("conversation") or {}
     if conversation.get("resumable"):
-        view["cli_conversation"] = {k: conversation.get(k) for k in ("active", "drafts", "cuts", "next_new_reason") if conversation.get(k) is not None}
+        view["cli_conversation"] = {k: conversation.get(k) for k in ("active", "drafts", "next_new_reason") if conversation.get(k) is not None}
     if prompts:
         keep = {"label", "runtime_seconds", "summary", "note", "shot_size", "lens", "camera_position", "movement", "directing_point", "dof", "primary_focus", "focus_planes", "focus_transition", "focus_purpose"}
         view["conti"] = [{k: v for k, v in s.items() if k in keep} for s in data.get("shots") or [] if s.get("use") is not False]
@@ -271,7 +271,7 @@ async def list_cuts(scene: str) -> str:
 
 @mcp.tool(structured_output=False)
 async def scene_scenario(scene: str, text: str = "", clear: bool = False, with_text: bool = False) -> str:
-    """씬 시나리오를 보거나 넣는다. 시나리오는 프롬프트 요청문에 들어간다(씬 대화를 새로 시작할 때 씬 전체, 이어 갈 때 그 컷 부분).
+    """씬 시나리오를 보거나 넣는다. 시나리오는 프롬프트 요청문에 들어간다(새 대화를 시작할 때 씬 전체, 컷 대화를 이어 갈 때 그 컷 부분).
     text를 주면 이 씬에 직접 넣는다(환경설정의 시나리오 폴더보다 우선). clear=True면 직접 넣은 것을 지우고 폴더 파일을 쓴다.
     아무것도 안 주면 지금 쓰는 시나리오가 어디서 오는지(source: scene | folder | 없음)와 컷 목록을 준다. with_text=True면 원문도 준다."""
     if text.strip():
@@ -404,9 +404,9 @@ async def draft_with_cli(
     effort: str | None = None,
 ) -> str:
     """작업자 PC에 설치된 CLI(환경설정에서 고른 것)로 스킬을 실행해 초안을 만든다. instruction을 주면 최신 초안(또는 base_version/base_take)을 고친다.
-    CLI는 씬마다 대화 하나를 이어 간다(첫 초안에서 스킬과 자료를 읽고, 다음 컷부터는 바로 쓴다). new_conversation=True면 새 대화로 시작한다.
+    CLI는 컷마다 대화 하나를 이어 간다(컷의 첫 초안에서 스킬과 자료를 읽고, 같은 컷의 수정부터는 바로 쓴다). new_conversation=True면 새 대화로 시작한다.
     model/effort를 주면 이번 초안만 그 값으로 실행한다(settings의 model_options·effort_options 참고, 빈 문자열은 CLI 기본값).
-    모델이 씬 대화의 모델과 다르면 새 대화가 된다.
+    모델이 컷 대화의 모델과 다르면 새 대화가 된다.
     몇 분 걸린다. wait로 기다린 뒤 latest_draft를 확인한다."""
     body = {"instruction": instruction, "base_version": base_version, "base_take": base_take or None, "seconds": seconds, "new_conversation": new_conversation}
     if model is not None:

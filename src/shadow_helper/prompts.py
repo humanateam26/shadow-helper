@@ -92,7 +92,7 @@ CONTI_FIELDS = [
 
 
 def scenario_lines(scenario: dict[str, Any] | None, *, full: bool) -> list[str]:
-    """요청문의 시나리오 절. full이면 씬 전체 원문(씬 대화를 새로 시작할 때), 아니면 이번 컷 부분만(이어 갈 때)."""
+    """요청문의 시나리오 절. full이면 씬 전체 원문(새 대화를 시작할 때), 아니면 이번 컷 부분만(컷 대화를 이어 갈 때)."""
     if not scenario:
         return []
     sections = scenario.get("sections") or []
@@ -188,7 +188,7 @@ def build_request(
         title = "## 등장 캐릭터 (시트를 쓰는 캐릭터)" if used else "## 씬의 캐릭터 (master-keyframe 레퍼런스 기준, 이 컷에 다 나오는 것은 아님)"
         lines += ["", title, *[f"- {name}" for name in seen]]
 
-    lines += ["", "## 에셋과 업로드 순서", "아래 번호를 그대로 쓴다. 이미지 파일은 직접 열어 구도·인물 위치·화풍을 확인하라."]
+    lines += ["", "## 에셋과 업로드 순서", OPEN_IMAGES]
     if not refs:
         lines.append("- (등록된 레퍼런스 없음)")
     for ref in refs:
@@ -290,21 +290,28 @@ def chosen_seconds(note: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
+OPEN_IMAGES = "아래 번호를 그대로 쓴다. 이미지 파일은 직접 열어 구도·인물 위치·화풍을 확인하라."
+
 RESUME_HEAD = (
-    "이 대화에서 앞서 읽은 스킬 지침(SKILL.md와 references) 그대로 다음 컷의 프롬프트를 작성한다. "
-    "스킬 문서는 다시 열지 말고, 아래 목록의 이번 컷 이미지 파일만 열어 확인하라. "
-    "앞 컷의 인물·동작·@image 번호와 섞지 말 것(번호는 아래 목록을 따른다). 앞 컷에서 이어지는 인물의 상태만 이어받는다.\n"
+    "이 대화에서 앞서 읽은 스킬 지침(SKILL.md와 references) 그대로 이 컷의 프롬프트를 다시 작성한다. 스킬 문서는 다시 열지 말 것.\n"
     "사용자에게 질문하지 말 것. 빠진 정보는 스킬 지침대로 채우고 '가정' 줄에 적는다."
 )
 
 
-def resume_request(request: str) -> str:
-    """씬 대화를 이어 갈 때의 요청문: 스킬을 읽으라는 첫 단락을 '앞서 읽은 지침대로'로 바꾸고 컷 내용은 그대로 둔다.
+def resume_request(request: str, unseen: list[str] | tuple[str, ...] = ()) -> str:
+    """컷 대화를 이어 갈 때의 요청문: 스킬을 읽으라는 첫 단락을 '앞서 읽은 지침대로'로 바꾸고 컷 내용은 그대로 둔다.
 
+    unseen은 이 대화에 아직 넣지 않은(새로 들어왔거나 바뀐) 이미지의 @image 번호다. 그 이미지만 열게 하고,
+    나머지는 이 대화에서 이미 본 것을 쓰게 한다. 작업자가 입력을 켜고 끄면 번호가 바뀌므로 번호는 이번 목록을 따르게 한다.
     2026-11-24 측정(S02): 스킬 문서와 앵커를 매번 다시 여는 왕복이 빠져 Claude Code 204→136초, Codex 114→78초.
     """
     start = request.find("## 컷")
-    return RESUME_HEAD + "\n\n" + (request[start:] if start >= 0 else request)
+    body = request[start:] if start >= 0 else request
+    if unseen:
+        images = f"아래 번호를 그대로 쓴다(입력이 바뀌었으면 앞 초안과 번호가 다를 수 있다). 새로 들어왔거나 바뀐 이미지 {', '.join(unseen)}만 열어 확인하라. 나머지는 이 대화에서 앞서 본 그대로다."
+    else:
+        images = "아래 번호를 그대로 쓴다(입력이 바뀌었으면 앞 초안과 번호가 다를 수 있다). 이미지는 모두 이 대화에서 앞서 본 그대로라 다시 열지 않는다."
+    return RESUME_HEAD + "\n\n" + body.replace(OPEN_IMAGES, images, 1)
 
 
 _FENCE = re.compile(r"```[a-zA-Z]*\n(.*?)```", re.S)

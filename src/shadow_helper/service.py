@@ -35,6 +35,15 @@ def _file_url(scene: str, label: str, file: str) -> str:
     return f"/files/{scene}/{label}/{file}"
 
 
+def _image_mark(path: Path) -> str:
+    """같은 이름으로 다시 받거나 전처리 결과로 바뀐 이미지를 알아보는 표시(크기-수정 시각)."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return "missing"
+    return f"{stat.st_size}-{stat.st_mtime_ns}"
+
+
 class Service:
     def __init__(
         self,
@@ -477,7 +486,7 @@ class Service:
                 "seconds_default": seconds,
                 "estimate": self._estimate(record, resolution, seconds),
                 "skill": self.settings.get("skills").get(mode, ""),
-                "conversation": self.conversation(scene, skill=self.settings.get("skills").get(mode, "")),
+                "conversation": self.conversation(scene, cut, skill=self.settings.get("skills").get(mode, "")),
                 # 이번 생성이 담는 컷의 시나리오 부분(씬 전체 원문은 빼고). 없으면 None.
                 "scenario": {k: v for k, v in (self._scenario_for(record) or {}).items() if k != "text"} or None,
                 "activities": self.activities(scene, label)[:10],
@@ -1061,29 +1070,33 @@ class Service:
         self.store.mutate(scene, cut, apply)
         return saved
 
-    # 씬 대화 -------------------------------------------------------------------
-    # 작업자는 씬 하나를 한 대화에서 컷 순서대로 만든다. 앱도 씬마다 CLI 대화를 하나 두고, 첫 초안에서 스킬과 자료를
-    # 읽힌 뒤 다음 초안부터는 그 대화를 이어 간다(2026-11-24 측정: 30~40% 빨라지고, 9분 쉰 뒤에도 캐시가 살아 있었다).
+    # 컷 대화 -------------------------------------------------------------------
+    # 컷마다 CLI 대화를 하나 두고, 그 컷의 첫 초안에서 스킬과 자료를 읽힌 뒤 같은 컷의 수정·다시 쓰기는 그 대화를 이어 간다
+    # (이어 가면 스킬 문서와 이미지를 다시 여는 왕복이 빠져 30~40% 빠르다. 2026-11-24 측정).
+    # 처음에는 씬마다 대화 하나였다. 2026-11-24~26 Claude Code 기록(대화 31개, 요청 118회)에서 씬 대화는 컷 3~5개를
+    # 쌓아 33만~45만 토큰까지 커졌고, 이어 간 요청의 평균 시작 크기가 25만이었다. 작업자는 컷을 오가며 고치므로
+    # (이어 간 요청 87회 중 63회가 앞 요청과 다른 컷) 다른 컷의 이미지·프롬프트가 늘 섞여 있었다. 그래서 컷 단위로 나눴다.
+    # 컷의 첫 초안은 스킬을 다시 읽어 조금 느리지만(약 115→170초), 시간을 가장 많이 아끼는 수정 이어 가기는 그대로다.
     # 대화가 너무 커지면 CLI가 앞부분을 요약하면서 세부를 잃으므로 그 전에 새로 시작한다.
     # 한도는 모델의 대화 한도의 절반이다(이 PC의 Claude Code 기본 모델 Opus 5.5는 100만 → 50만, 캐시는 1시간 유지).
-    # 한도를 모르면(Codex 등) 14만으로 본다. 초안 수 상한은 씬 하나가 대개 한 대화에 들어가도록 잡았다.
+    # 한도를 모르면(Codex 등) 14만으로 본다.
     CONVERSATION_MAX_DRAFTS = 12
     CONVERSATION_MAX_TOKENS = 140_000
     CONVERSATION_WINDOW_SHARE = 0.5
 
-    def _conversation_file(self, scene: str) -> Path:
-        return self.store.root() / paths.safe_name(scene) / "conversation.json"
+    def _conversation_file(self, scene: str, cut: int | str) -> Path:
+        return self.store.cut_dir(scene, cut) / "conversation.json"
 
-    def _conversations(self, scene: str) -> dict[str, Any]:
-        file = self._conversation_file(scene)
+    def _conversations(self, scene: str, cut: int | str) -> dict[str, Any]:
+        file = self._conversation_file(scene, cut)
         try:
             data = json.loads(file.read_text(encoding="utf-8")) if file.is_file() else {}
         except (OSError, json.JSONDecodeError):
             data = {}
         return data if isinstance(data, dict) else {}
 
-    def _save_conversations(self, scene: str, data: dict[str, Any]) -> None:
-        file = self._conversation_file(scene)
+    def _save_conversations(self, scene: str, cut: int | str, data: dict[str, Any]) -> None:
+        file = self._conversation_file(scene, cut)
         file.parent.mkdir(parents=True, exist_ok=True)
         tmp = file.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1103,10 +1116,10 @@ class Service:
             return "대화가 길어짐"
         return None
 
-    def conversation(self, scene: str, *, skill: str = "") -> dict[str, Any]:
-        """지금 설정된 CLI로 이 씬에서 이어 가는 대화의 상태."""
+    def conversation(self, scene: str, cut: int | str, *, skill: str = "") -> dict[str, Any]:
+        """지금 설정된 CLI로 이 컷에서 이어 가는 대화의 상태."""
         cli = self.settings.get("cli")
-        item = self._conversations(scene).get(cli)
+        item = self._conversations(scene, cut).get(cli)
         state: dict[str, Any] = {"cli": cli, "resumable": cli in clis.RESUMABLE, "active": False}
         if item and cli in clis.RESUMABLE:
             reason = self._stale_reason(item, model=self.settings.model(cli), skill=skill)
@@ -1117,19 +1130,18 @@ class Service:
                     # 화면에서 이번 초안만 다른 모델을 고르면 새 대화가 된다는 것을 알리려고 보낸다.
                     "model": item.get("model") or "",
                     "drafts": item.get("drafts", 0),
-                    "cuts": item.get("cuts", []),
                     "started_at": item.get("started_at"),
                     "last_used_at": item.get("last_used_at"),
                 }
             )
         return state
 
-    def reset_conversation(self, scene: str) -> dict[str, Any]:
-        """이 씬의 대화를 잊는다. 다음 초안은 스킬과 자료를 처음부터 읽는 새 대화로 시작한다."""
-        data = self._conversations(scene)
+    def reset_conversation(self, scene: str, cut: int | str) -> dict[str, Any]:
+        """이 컷의 대화를 잊는다. 다음 초안은 스킬과 자료를 처음부터 읽는 새 대화로 시작한다."""
+        data = self._conversations(scene, cut)
         data.pop(self.settings.get("cli"), None)
-        self._save_conversations(scene, data)
-        return self.conversation(scene)
+        self._save_conversations(scene, cut, data)
+        return self.conversation(scene, cut)
 
     # 씬 시나리오 ------------------------------------------------------------------
     # 작업자는 씬 시나리오, 컷 콘티, 앵커샷을 함께 읽히고 컷마다 프롬프트를 만든다. 시나리오는 씬에 직접 넣은 것
@@ -1221,9 +1233,9 @@ class Service:
         """설정된 CLI로 스킬을 실행해 초안을 만든다. 수정 요청이 있으면 이전 초안을 고친 새 버전을 만든다.
 
         fresh면 이전 초안을 보지 않고 처음부터 다시 쓴다(instruction은 추가 지시로 쓴다).
-        씬에 이어 가는 대화가 있으면 그 대화에서 쓰고, new_conversation이면 새 대화로 시작한다.
+        이 컷에 이어 가는 대화가 있으면 그 대화에서 쓰고, new_conversation이면 새 대화로 시작한다.
         model/effort를 주면 이번 초안만 환경설정 대신 그 값으로 실행한다(None이면 환경설정, 빈 문자열이면 CLI 기본값).
-        모델이 씬 대화를 시작한 모델과 다르면 새 대화로 시작한다.
+        모델이 컷 대화를 시작한 모델과 다르면 새 대화로 시작한다.
         """
         record = self.store.load(scene, cut)
         mode = prompts.infer_mode(record)
@@ -1252,15 +1264,19 @@ class Service:
         if effort and effort not in EFFORTS[cli]:
             allowed = ", ".join(EFFORTS[cli]) or "없음"
             raise ServiceError(f"{clis.NAMES[cli]}의 effort는 다음 중 하나여야 합니다: {allowed}")
-        # 대화는 씬 폴더 전체를 읽을 수 있게 시작한다. 이어 갈 때는 처음 준 읽기 권한이 그대로 쓰여서, 다음 컷의 파일도 열 수 있어야 한다.
-        scene_dir = self.store.root() / paths.safe_name(scene)
         # Codex는 요청문의 경로만으로는 이미지를 열어 보지 않을 수 있어(측정에서 이미지를 연 기록이 없었다) 직접 붙인다.
-        images = [cut_dir / ref["file"] for ref in refs if media.is_image(cut_dir / ref["file"])]
-        current = self._conversations(scene).get(cli)
-        # 같은 씬에서 씬 대화를 쓰는(새로 여는 중이거나 이어 가는) 초안이 돌고 있을 때만 막는다. 대화 밖에서 따로 도는
-        # 초안까지 세면, 여러 컷을 한꺼번에 돌린 뒤의 수정 요청이 대화를 못 쓴다(2026-11-24 S74 C01 v2).
+        # 이미지마다 파일 크기·수정 시각을 표시로 남겨, 이어 가는 대화에서는 그 대화에 아직 없는(새로 들어왔거나 바뀐) 이미지만
+        # 다시 열게 한다. 같은 이미지를 수정 요청마다 다시 넣으면 대화만 커진다.
+        image_refs = [ref for ref in refs if media.is_image(cut_dir / ref["file"])]
+        marks = {ref["file"]: _image_mark(cut_dir / ref["file"]) for ref in image_refs}
+        current = self._conversations(scene, cut).get(cli)
+        seen = set((current or {}).get("images") or [])
+        unseen = [ref for ref in image_refs if f"{ref['file']}|{marks[ref['file']]}" not in seen]
+        # 이 컷의 대화를 쓰는(새로 여는 중이거나 이어 가는) 초안이 돌고 있을 때만 막는다. 대화 밖에서 따로 도는
+        # 초안까지 세면, 여러 초안을 한꺼번에 돌린 뒤의 수정 요청이 대화를 못 쓴다(2026-11-24 S74 C01 v2).
         drafting_here = any(
-            a["kind"] == "draft" and a["scene"] == scene and a["status"] == "running" and a.get("conversation") in ("new", "continue") and a.get("cli") == cli
+            a["kind"] == "draft" and a["scene"] == scene and a["cut"] == cut_label(cut) and a["status"] == "running"
+            and a.get("conversation") in ("new", "continue") and a.get("cli") == cli
             for a in self._activities.values()
         )
         note = None
@@ -1268,36 +1284,38 @@ class Service:
             plan = "single"
         elif drafting_here:
             # 같은 대화에 두 요청이 동시에 들어가면 순서가 꼬인다. 이번 것은 대화 밖에서 한 번만 쓴다.
-            plan, note = "single", "같은 씬에서 다른 초안을 만드는 중이라 씬 대화를 쓰지 않고 따로 만들었습니다."
+            plan, note = "single", "이 컷에서 다른 초안을 만드는 중이라 컷 대화를 쓰지 않고 따로 만들었습니다."
         elif new_conversation or not current:
             plan = "new"
         else:
             reason = self._stale_reason(current, model=model, skill=skill)
             plan, note = ("new", f"{reason}: 새 대화로 시작했습니다.") if reason else ("continue", None)
         activity = self._activity("draft", scene, cut, "프롬프트 수정" if base_prompt else "프롬프트 작성")
-        how = {"continue": " · 씬 대화 이어 가기", "new": " · 새 대화 (스킬과 자료를 처음부터 읽음)"}.get(plan, "")
+        how = {"continue": " · 컷 대화 이어 가기", "new": " · 새 대화 (스킬과 자료를 처음부터 읽음)"}.get(plan, "")
         activity["stage"] = f"{clis.NAMES[cli]} 실행 중{how}"
         activity["conversation"], activity["cli"] = plan, cli
 
         async def work() -> None:
             nonlocal plan, note
 
-            def call(text: str, session: str | None) -> clis.RunResult:
+            def call(text: str, session: str | None, attach: list[dict[str, Any]]) -> clis.RunResult:
+                # 읽기 권한은 이 컷 폴더만 준다. 컷의 입력 파일은 모두 여기 있고, 이어 갈 때도 처음 준 권한이 그대로 쓰인다.
                 return self._cli_runner(
-                    cli, text, model=model, effort=effort, cwd=skill_dir, read_dirs=[scene_dir], session=session, images=images
+                    cli, text, model=model, effort=effort, cwd=skill_dir, read_dirs=[cut_dir], session=session,
+                    images=[cut_dir / ref["file"] for ref in attach],
                 )
 
             if plan == "continue":
                 try:
-                    result = await asyncio.to_thread(call, prompts.resume_request(request_cut), current["id"])
+                    result = await asyncio.to_thread(call, prompts.resume_request(request_cut, [ref["tag"] for ref in unseen]), current["id"], unseen)
                 except clis.CliError as error:
                     # 대화 기록이 지워졌거나 로그인이 바뀐 경우. 새 대화로 다시 한다.
-                    plan, note = "new", f"씬 대화를 이어 가지 못해 새 대화로 시작했습니다: {str(error)[:200]}"
+                    plan, note = "new", f"컷 대화를 이어 가지 못해 새 대화로 시작했습니다: {str(error)[:200]}"
                     activity["conversation"] = plan
                     activity["stage"] = f"{clis.NAMES[cli]} 실행 중 · 새 대화 (이어 가기 실패)"
-                    result = await asyncio.to_thread(call, request, None)
+                    result = await asyncio.to_thread(call, request, None, image_refs)
             else:
-                result = await asyncio.to_thread(call, request, None)
+                result = await asyncio.to_thread(call, request, None, image_refs)
             activity["stage"] = f"{clis.NAMES[cli]} 완료"
             parsed = prompts.parse_output(result.text)
             if not parsed["prompt_en"]:
@@ -1326,34 +1344,37 @@ class Service:
                     "prompt_ko": parsed["prompt_ko"],
                     "note": parsed["note"],
                     "elapsed_s": result.elapsed_s,
-                    # new: 새 대화로 시작(스킬·자료를 처음부터 읽음), continue: 씬 대화를 이어 감, single: 대화 밖에서 한 번
+                    # new: 새 대화로 시작(스킬·자료를 처음부터 읽음), continue: 컷 대화를 이어 감, single: 대화 밖에서 한 번
                     "conversation": plan,
                     "conversation_note": note,
                 },
             )
-            self._record_conversation(scene, cli, plan, result, model=model, skill=skill, cut_label_=cut_label(cut))
+            shown = [f"{file}|{mark}" for file, mark in marks.items()]
+            self._record_conversation(scene, cut, cli, plan, result, model=model, skill=skill, images=shown)
 
         self._spawn(activity, work)
         return {"activity": activity, "cut": self.cut(scene, cut)}
 
-    def _record_conversation(self, scene: str, cli: str, plan: str, result: clis.RunResult, *, model: str, skill: str, cut_label_: str) -> None:
+    def _record_conversation(
+        self, scene: str, cut: int | str, cli: str, plan: str, result: clis.RunResult, *, model: str, skill: str, images: list[str]
+    ) -> None:
         if plan == "single" or not result.session:
             return
-        data = self._conversations(scene)
+        data = self._conversations(scene, cut)
         if plan == "new" or cli not in data:
-            data[cli] = {"id": result.session, "model": model or "", "skill": skill, "started_at": now_iso(), "drafts": 0, "cuts": [], "context_tokens": 0}
+            data[cli] = {"id": result.session, "model": model or "", "skill": skill, "started_at": now_iso(), "drafts": 0, "context_tokens": 0, "images": []}
         item = data[cli]
         item["id"] = result.session
         item["drafts"] = int(item.get("drafts") or 0) + 1
-        if cut_label_ not in item["cuts"]:
-            item["cuts"].append(cut_label_)
+        # 이 대화에 넣은 이미지(파일|크기-수정 시각). 다음 수정 요청은 여기 없는 이미지만 다시 연다.
+        item["images"] = sorted(set(item.get("images") or []) | set(images))
         # 실행이 알려 준 대화 크기는 누적값이 아니라 지금 크기다.
         if result.context_tokens:
             item["context_tokens"] = int(result.context_tokens)
         if result.context_window:
             item["context_window"] = int(result.context_window)
         item["last_used_at"] = now_iso()
-        self._save_conversations(scene, data)
+        self._save_conversations(scene, cut, data)
 
     def brief(self, scene: str, cut: int | str, *, instruction: str = "", base_version: int | None = None, seconds: int | None = None) -> dict[str, Any]:
         """대화 중인 에이전트가 직접 초안을 쓸 때 필요한 것: 읽을 스킬 파일과, CLI에 주는 것과 같은 작업 요청문."""

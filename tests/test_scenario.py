@@ -85,14 +85,15 @@ async def test_the_request_carries_the_scene_then_only_the_cut(make_service, tmp
     assert "이 컷의 내용:" not in brief, "시나리오가 있으면 샷 관찰 요약은 넣지 않는다"
     assert service.cut("S12", 1)["scenario"]["sections"][0]["number"] == 1
 
-    await service.start_draft("S12", 1)
-    await service.wait_idle()
-    await service.start_draft("S12", 2)
-    await service.wait_idle()
-    first, second = cli.calls[0]["prompt"], cli.calls[1]["prompt"]
+    for cut, instruction in ((1, ""), (2, ""), (1, "한숨을 넣어 줘")):
+        await service.start_draft("S12", cut, instruction=instruction)
+        await service.wait_idle()
+    first, other_cut, revision = (c["prompt"] for c in cli.calls)
     assert "## 씬 시나리오 (원문 전체" in first
-    assert second.startswith(prompts.RESUME_HEAD) and "## 이번 컷 시나리오 (원문 · [CUT #2] 거울 앞의 소라)" in second
-    assert "거울 속 자신" in second and "소라야, 준비됐어?" not in second
+    # 대화는 컷마다 따로라, 다른 컷의 첫 초안도 씬 전체를 읽는다.
+    assert "## 씬 시나리오 (원문 전체" in other_cut and not other_cut.startswith(prompts.RESUME_HEAD)
+    assert revision.startswith(prompts.RESUME_HEAD) and "## 이번 컷 시나리오 (원문 · [CUT #1] 매니저가 들어온다)" in revision
+    assert "소라야, 준비됐어?" in revision and "거울 속 자신" not in revision
 
 
 def test_scenario_endpoints(service, tmp_path):
