@@ -566,7 +566,7 @@ async function openScenario() {
   dialog.innerHTML = `<div class="stack">
     <div class="row" style="justify-content:space-between"><h2 id="dialog-title">${esc(code)} 시나리오</h2><button type="button" class="btn sm" data-act="dialog-close">닫기</button></div>
     <p class="muted small">지금 쓰는 것: ${esc(where)}${esc(cuts)}</p>
-    <p class="muted small">프롬프트를 만들 때 씬 대화를 새로 시작하면 씬 전체를, 대화를 이어 갈 때는 그 컷 부분을 함께 줍니다. 컷마다 <span class="mono">[CUT #1]</span> 같은 표시가 있으면 컷별로 나눠 씁니다. 여기 넣은 것이 환경설정의 시나리오 폴더보다 먼저입니다.</p>
+    <p class="muted small">프롬프트를 만들 때 새 대화를 시작하면 씬 전체를, 컷 대화를 이어 갈 때는 그 컷 부분을 함께 줍니다. 컷마다 <span class="mono">[CUT #1]</span> 같은 표시가 있으면 컷별로 나눠 씁니다. 여기 넣은 것이 환경설정의 시나리오 폴더보다 먼저입니다.</p>
     ${info.error ? `<p class="note fail">${esc(info.error)}</p>` : ''}
     <div class="row"><label class="btn sm">텍스트 파일 열기<input type="file" accept=".txt,text/plain" data-change="scenario-file" hidden></label><span class="dim small">UTF-8 텍스트(.txt)</span></div>
     <textarea id="scenario-text" rows="18" aria-label="시나리오 원문" placeholder="S# 2 공연장 외곽. N.&#10;&#10;[CUT #1] 부감 비행 샷 :&#10;…">${esc(info.text || '')}</textarea>
@@ -736,7 +736,7 @@ function renderCut() {
   let recompose = '';
   if (draft) {
     const latest = c.drafts[c.drafts.length - 1];
-    const convWord = { continue: '씬 대화 이어서', new: '새 대화', single: '대화 밖에서 한 번' }[draft.conversation];
+    const convWord = { continue: '컷 대화 이어서', new: '새 대화', single: '대화 밖에서 한 번' }[draft.conversation];
     const by = draft.source === 'cli' ? `${CLI_NAME[draft.cli] || draft.cli}${draft.model ? ` · ${draft.model}` : ''}${draft.effort ? ` · ${draft.effort}` : ''}${convWord ? ` · ${convWord}` : ''}${draft.elapsed_s ? ` · ${Math.round(draft.elapsed_s)}초` : ''}`
       : draft.source === 'agent' ? `대화 중인 에이전트${draft.cli ? ` (${draft.cli})` : ''}가 저장` : '직접 수정';
     const est = ui.estimate || {};
@@ -805,18 +805,18 @@ function renderCut() {
         <div><dt>스킬</dt><dd>${esc(c.skill)}</dd></div><div><dt>실행 CLI</dt><dd>${esc(CLI_NAME[cli])}${cliInfo.installed || state.clis.pending ? '' : ' (없음)'}</dd></div>
         <div><dt><label for="run-model">모델</label></dt><dd>${modelPick}</dd></div><div><dt><label for="run-effort">추론 강도 (effort)</label></dt><dd>${effortPick}</dd></div></dl>
       <p class="small dim">여기서 고른 값은 이 컷에서 만드는 초안에만 씁니다. <a href="#/settings">기본값은 환경설정에서</a></p></details>`;
-  // 씬 대화: 첫 초안에서 스킬과 자료를 읽고, 다음 초안부터는 같은 대화를 이어 가서 빠르다.
+  // 컷 대화: 컷의 첫 초안에서 스킬과 자료를 읽고, 같은 컷의 다음 초안부터는 그 대화를 이어 가서 빠르다.
   const conv = c.conversation || {};
   let convLine = '';
   if (conv.resumable) {
     const otherModel = conv.active && runModel !== (conv.model || '');
     const status = otherModel
-      ? `고른 모델(${runModel || 'CLI 기본값'})이 씬 대화의 모델(${conv.model || 'CLI 기본값'})과 달라 다음 초안은 새 대화로 시작합니다(스킬과 자료를 처음부터 읽어 몇 분 걸립니다).`
+      ? `고른 모델(${runModel || 'CLI 기본값'})이 컷 대화의 모델(${conv.model || 'CLI 기본값'})과 달라 다음 초안은 새 대화로 시작합니다(스킬과 자료를 처음부터 읽어 몇 분 걸립니다).`
       : conv.active
-        ? `씬 대화를 이어 갑니다 · 이 대화의 초안 ${conv.drafts}개 (${(conv.cuts || []).join(', ')}). 스킬과 자료를 다시 읽지 않아 더 빠릅니다.`
+        ? `컷 대화를 이어 갑니다 · 이 대화의 초안 ${conv.drafts}개. 스킬과 이미 본 이미지를 다시 읽지 않아 더 빠릅니다.`
         : conv.next_new_reason
           ? `${conv.next_new_reason}. 다음 초안은 새 대화로 시작합니다(스킬과 자료를 처음부터 읽어 몇 분 걸립니다).`
-          : '이 씬의 첫 초안은 새 대화로 시작합니다(스킬과 자료를 처음부터 읽어 몇 분 걸립니다).';
+          : '이 컷의 첫 초안은 새 대화로 시작합니다(스킬과 자료를 처음부터 읽어 몇 분 걸립니다).';
     convLine = `<div class="row small dim"><span>${esc(status)}</span>${conv.active && !otherModel
       ? `<label class="check"><input type="checkbox" data-change="newconv"${ui.newConversation ? ' checked' : ''}${drafting ? ' disabled' : ''}>새 대화로 시작</label>`
       : ''}</div>`;

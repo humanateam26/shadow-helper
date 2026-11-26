@@ -184,14 +184,6 @@ def create_app(service: Service) -> FastAPI:
     async def scene_scenario_clear(scene: str):
         return service.clear_scene_scenario(scene)
 
-    @app.get("/api/scenes/{scene}/conversation")
-    async def scene_conversation(scene: str):
-        return service.conversation(scene)
-
-    @app.delete("/api/scenes/{scene}/conversation")
-    async def scene_conversation_reset(scene: str):
-        return service.reset_conversation(scene)
-
     @app.get("/api/scenes/{scene}/reel")
     async def reel(scene: str):
         return service.reel(scene)
@@ -212,6 +204,14 @@ def create_app(service: Service) -> FastAPI:
     @app.get("/api/cuts/{scene}/{cut}")
     async def cut(scene: str, cut: str):
         return service.cut(scene, cut)
+
+    @app.get("/api/cuts/{scene}/{cut}/conversation")
+    async def cut_conversation(scene: str, cut: str):
+        return service.conversation(scene, cut)
+
+    @app.delete("/api/cuts/{scene}/{cut}/conversation")
+    async def cut_conversation_reset(scene: str, cut: str):
+        return service.reset_conversation(scene, cut)
 
     @app.post("/api/cuts/{scene}/{cut}/materials")
     async def materials(scene: str, cut: str):

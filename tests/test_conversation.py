@@ -1,7 +1,8 @@
-"""씬 대화: 씬의 첫 초안에서 스킬과 자료를 읽히고, 다음 초안부터는 같은 CLI 대화를 이어 간다.
+"""컷 대화: 컷의 첫 초안에서 스킬과 자료를 읽히고, 같은 컷의 다음 초안부터는 같은 CLI 대화를 이어 간다.
 
-작업자는 씬 하나를 한 대화에서 컷 순서대로 만든다. 매번 새로 실행하면 스킬 문서와 앵커를 다시 여는 왕복 때문에
-느리다(2026-11-24 측정: 이어 가면 Claude Code 204→136초, Codex 114→78초).
+매번 새로 실행하면 스킬 문서와 앵커를 다시 여는 왕복 때문에 느리다(2026-11-24 측정: 이어 가면 Claude Code 204→136초,
+Codex 114→78초). 처음에는 씬마다 대화 하나였지만, 컷 3~5개가 쌓여 33만~45만 토큰까지 커지고 다른 컷의 자료가 섞여서
+컷 단위로 나눴다(2026-11-26).
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ async def draft(service, cut: int, **options) -> dict:
     return service.cut("S12", cut)
 
 
-async def test_the_next_cut_continues_the_scene_conversation(make_service):
+async def test_each_cut_keeps_its_own_conversation(make_service):
     cli = RecordingCli()
     service = make_service(cli_runner=cli)
     await service.fetch_materials("S12", 1)
@@ -31,19 +32,36 @@ async def test_the_next_cut_continues_the_scene_conversation(make_service):
     first = await draft(service, 1)
     assert first["drafts"][-1]["conversation"] == "new"
     assert cli.calls[0]["session"] is None and "SKILL.md를 처음부터 끝까지 읽고" in cli.calls[0]["prompt"]
-    scene_dir = Path(service.settings.get("work_dir")) / "records" / "S12"
-    assert cli.calls[0]["read_dirs"] == [scene_dir], "대화를 이어 갈 때 다음 컷의 파일도 열 수 있게 씬 폴더를 연다"
+    cut_dir = service.store.cut_dir("S12", 1)
+    assert cli.calls[0]["read_dirs"] == [cut_dir], "읽기 권한은 이 컷 폴더만"
+    assert (cut_dir / "conversation.json").is_file()
+    shown = [Path(p) for p in cli.calls[0]["images"]]
+    assert shown and all(p.is_file() and p.suffix == ".png" for p in shown) and len(shown) == len(first["refs"])
 
+    # 다른 컷은 C01의 대화를 이어 가지 않고 자기 대화를 연다.
     second = await draft(service, 2)
-    call = cli.calls[1]
-    assert call["session"] == "session-1"
+    assert cli.calls[1]["session"] is None and second["drafts"][-1]["conversation"] == "new"
+    assert cli.calls[1]["read_dirs"] == [service.store.cut_dir("S12", 2)]
+
+    # C02를 거쳐 C01로 돌아와 고치면 C01의 대화를 이어 간다. 이미 본 이미지는 다시 붙이거나 열게 하지 않는다.
+    again = await draft(service, 1, instruction="한숨을 넣어 줘")
+    call = cli.calls[2]
+    assert call["session"] == "session-1" and again["drafts"][-1]["conversation"] == "continue"
     assert call["prompt"].startswith(prompts.RESUME_HEAD) and "SKILL.md를 처음부터" not in call["prompt"]
-    assert "## 컷" in call["prompt"] and "S12 C02" in call["prompt"]
-    assert all(Path(p).is_file() and p.suffix == ".png" for p in call["images"]) and len(call["images"]) == len(second["refs"])
-    assert second["drafts"][-1]["conversation"] == "continue"
-    assert second["conversation"] == {
-        **second["conversation"], "active": True, "drafts": 2, "cuts": ["C01", "C02"], "next_new_reason": None,
-    }
+    assert "S12 C01" in call["prompt"] and "## 수정 작업" in call["prompt"]
+    assert call["images"] == [] and "이미지는 모두 이 대화에서 앞서 본 그대로" in call["prompt"]
+    assert prompts.OPEN_IMAGES not in call["prompt"]
+    assert again["conversation"] == {**again["conversation"], "active": True, "drafts": 2, "next_new_reason": None}
+    assert "cuts" not in again["conversation"]
+
+    # 이미지가 바뀌면(다시 받음, 전처리 결과) 그 이미지만 다시 붙이고 열게 한다.
+    ref = again["refs"][0]
+    changed = cut_dir / ref["file"]
+    changed.write_bytes(changed.read_bytes() + b"x")
+    await draft(service, 1, instruction="한 번 더")
+    call = cli.calls[3]
+    assert call["session"] == "session-1" and [Path(p) for p in call["images"]] == [changed]
+    assert f"새로 들어왔거나 바뀐 이미지 {ref['tag']}만 열어" in call["prompt"]
 
 
 async def test_the_worker_can_start_a_new_conversation(make_service):
@@ -53,9 +71,10 @@ async def test_the_worker_can_start_a_new_conversation(make_service):
     await draft(service, 1)
     detail = await draft(service, 1, new_conversation=True)
     assert cli.calls[1]["session"] is None and detail["drafts"][-1]["conversation"] == "new"
-    assert detail["conversation"]["drafts"] == 1 and detail["conversation"]["cuts"] == ["C01"]
+    assert detail["conversation"]["drafts"] == 1
+    assert len(cli.calls[1]["images"]) == len(detail["refs"]), "새 대화에는 이미지를 모두 다시 붙인다"
 
-    assert service.reset_conversation("S12")["active"] is False
+    assert service.reset_conversation("S12", 1)["active"] is False
     await draft(service, 1)
     assert cli.calls[2]["session"] is None, "대화를 잊으면 다음 초안은 새로 시작한다"
 
@@ -92,7 +111,7 @@ async def test_a_long_conversation_or_another_model_starts_fresh(make_service):
 
 
 async def test_a_draft_can_use_its_own_model_and_effort(make_service):
-    """컷 화면에서 고른 모델·effort는 그 초안에만 쓰고 환경설정은 그대로 둔다. 다른 모델이면 씬 대화를 새로 연다."""
+    """컷 화면에서 고른 모델·effort는 그 초안에만 쓰고 환경설정은 그대로 둔다. 다른 모델이면 컷 대화를 새로 연다."""
     cli = RecordingCli()
     service = make_service(cli_runner=cli)
     await service.fetch_materials("S12", 1)
@@ -172,14 +191,18 @@ def test_codex_conversation_size_comes_from_its_session_log(tmp_path, monkeypatc
 
 
 async def test_drafts_running_outside_the_conversation_do_not_block_it(make_service):
-    """여러 컷을 한꺼번에 돌린 뒤의 수정 요청이 대화를 못 쓰던 문제(S74 C01 v2): 대화 밖에서 도는 초안은 막지 않는다."""
+    """여러 초안을 한꺼번에 돌린 뒤의 수정 요청이 대화를 못 쓰던 문제(S74 C01 v2): 대화 밖에서 도는 초안이나
+    다른 컷의 대화를 쓰는 초안은 막지 않는다."""
     cli = RecordingCli()
     service = make_service(cli_runner=cli)
     await service.fetch_materials("S12", 1)
     await draft(service, 1)
-    service._activities["other"] = {"id": "other", "kind": "draft", "scene": "S12", "cut": "C02", "status": "running", "conversation": "single", "cli": "claude"}
+    service._activities["other"] = {"id": "other", "kind": "draft", "scene": "S12", "cut": "C01", "status": "running", "conversation": "single", "cli": "claude", "started_at": "2026-11-26T00:00:00"}
     detail = await draft(service, 1, instruction="한숨을 넣어 줘")
     assert detail["drafts"][-1]["conversation"] == "continue"
-    service._activities["other"]["conversation"] = "continue"
+    service._activities["other"].update(cut="C02", conversation="continue")
     detail = await draft(service, 1, instruction="한 번 더")
-    assert detail["drafts"][-1]["conversation"] == "single", "대화를 쓰는 초안이 돌고 있으면 같은 대화에 끼어들지 않는다"
+    assert detail["drafts"][-1]["conversation"] == "continue", "다른 컷의 대화는 이 컷의 대화와 따로다"
+    service._activities["other"]["cut"] = "C01"
+    detail = await draft(service, 1, instruction="또 한 번")
+    assert detail["drafts"][-1]["conversation"] == "single", "같은 컷의 대화를 쓰는 초안이 돌고 있으면 끼어들지 않는다"

@@ -489,7 +489,7 @@ Overall requirements: Keep the 21:9 ultra-wide composition throughout. No subtit
 def demo_cli_runner(cli: str, prompt: str, *, session: str | None = None, **_: Any) -> clis.RunResult:
     """데모 모드에서 CLI 대신 쓰는 것. 요청문을 보고 형식만 맞춘 예시를 돌려준다.
 
-    씬 대화도 흉내 낸다: 이어 가면 받은 대화 ID를, 새로 시작하면 새 ID를 돌려준다.
+    컷 대화도 흉내 낸다: 이어 가면 받은 대화 ID를, 새로 시작하면 새 ID를 돌려준다.
     """
     time.sleep(1.2)
     revised = "## 수정 작업" in prompt
