@@ -214,3 +214,50 @@ async def test_unfinished_work_is_picked_up_after_restart(make_service):
     await restarted.resume_pending()
     take = restarted.cut("S17", 3)["takes"][0]
     assert take["status"] == "failed" and "과금되지 않았습니다" in take["error"]
+
+
+async def test_refetch_turns_off_superseded_anchors_and_never_reuses_input_numbers(make_service):
+    """master-keyframe에서 앵커샷이 새 판으로 바뀐 뒤 다시 가져오면 옛 판은 꺼지고, 지운 입력의 번호(파일 이름)는 다시 쓰지 않는다."""
+    import httpx
+
+    base = fakes.mk_transport()
+    replaced = {"on": False}
+    new_id = 999_999_001
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if replaced["on"] and path == f"/api/v1/artifacts/{new_id}/content":
+            return httpx.Response(200, content=fakes.make_png(1280, 548, fakes.TONES[0], 0.7), headers={"content-type": "image/png"})
+        response = base.handle_request(request)
+        if replaced["on"] and path == "/api/v1/variations/S17-C03-A/artifacts":
+            response.read()
+            body = response.json()
+            body["current_qc_artifact_id"] = new_id
+            return httpx.Response(200, json=body)
+        return response
+
+    service = make_service(mk_transport=httpx.MockTransport(handler))
+    first = await service.fetch_materials("S17", 3)
+    old_anchor = next(i for i in first["inputs"] if i["kind"] == "anchor")
+    assert old_anchor["url"].split("?")[1].startswith("v="), "파일 주소에 버전 표시가 붙어 브라우저가 옛 그림을 쓰지 않는다"
+
+    # 작업자가 맨 끝 번호의 시트를 지운 뒤 master-keyframe 쪽 앵커샷이 새 판으로 바뀌었다.
+    sheet = max((i for i in first["inputs"] if i["kind"] == "sheet"), key=lambda i: int(i["id"][2:]))
+    service.update_input("S17", 3, sheet["id"], remove=True)
+    replaced["on"] = True
+    again = await service.fetch_materials("S17", 3)
+
+    anchors = [i for i in again["inputs"] if i["kind"] == "anchor"]
+    old, new = anchors[0], anchors[1]
+    assert old["id"] == old_anchor["id"] and old["use"] is False and old["superseded"] is True
+    assert new["use"] is True and new["source_ref"] == f"mk:artifact:{new_id}"
+    kept = {i["id"] for i in first["inputs"]} - {sheet["id"]}
+    added = [i for i in again["inputs"] if i["id"] not in kept]
+    highest = max(int(i["id"][2:]) for i in first["inputs"])
+    assert added and all(int(i["id"][2:]) > highest for i in added), "지운 입력의 번호를 다시 쓰지 않는다"
+    assert len({i["file"] for i in again["inputs"]}) == len(again["inputs"])
+
+    # 작업자가 옛 판을 다시 켜면, 다음에 또 가져와도 끄지 않는다.
+    service.update_input("S17", 3, old["id"], use=True)
+    third = await service.fetch_materials("S17", 3)
+    assert next(i for i in third["inputs"] if i["id"] == old["id"])["use"] is True

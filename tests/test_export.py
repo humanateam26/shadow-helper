@@ -58,7 +58,7 @@ def test_reel_plays_picked_takes_and_falls_back_to_the_latest(scene):
     assert reel["playable"] == 3 and reel["picked"] == 2 and reel["seconds"] == 12.0
     # 이어 보다가 다른 테이크로 바꿔 끼워 볼 수 있게 컷의 완료된 테이크를 모두 준다.
     assert [t["id"] for t in reel["cuts"][0]["takes"]] == ["T1", "T2"]
-    assert reel["cuts"][0]["takes"][1]["url"] == "/files/S17/C01/takes/T2.mp4"
+    assert reel["cuts"][0]["takes"][1]["url"].split("?")[0] == "/files/S17/C01/takes/T2.mp4"
     assert reel["exported"] is False
 
 

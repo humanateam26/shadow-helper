@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -17,6 +18,8 @@ from typing import Any, Callable
 from . import paths, structure
 
 RUNNING = ("queued", "running")
+_INPUT_NUMBER = re.compile(r"in(\d+)")
+_INPUT_FILE_NUMBER = re.compile(r"(?:^|_)in(\d+)(?=_|$)")
 
 
 def now_iso() -> str:
@@ -127,11 +130,25 @@ class Store:
             return deepcopy(data)
 
     def next_input_id(self, data: dict[str, Any]) -> str:
+        """지운 입력의 번호도 다시 쓰지 않는다.
+
+        파일 이름이 입력 번호로 정해져서(anchor_in5.png), 번호를 다시 쓰면 지운 입력과 같은 주소에 다른 그림이
+        들어가고 화면은 브라우저가 기억한 옛 그림을 보여 준다. 지운 입력의 파일은 inputs 폴더에 남아 있으므로
+        옛 기록은 그 파일 이름까지 보고 다음 번호를 정한다.
+        """
+        seq = int(data.get("input_seq") or 0)
+        if not seq:
+            numbers = [int(m.group(1)) for item in data["inputs"] if (m := _INPUT_NUMBER.fullmatch(str(item["id"])))]
+            folder = self.cut_dir(data["scene"], data["cut"]) / "inputs"
+            if folder.is_dir():
+                numbers += [int(m.group(1)) for p in folder.iterdir() if (m := _INPUT_FILE_NUMBER.search(p.stem))]
+            seq = max(numbers, default=0)
         used = {item["id"] for item in data["inputs"]}
-        index = len(used) + 1
-        while f"in{index}" in used:
-            index += 1
-        return f"in{index}"
+        seq += 1
+        while f"in{seq}" in used:
+            seq += 1
+        data["input_seq"] = seq
+        return f"in{seq}"
 
     def next_take_id(self, data: dict[str, Any]) -> str:
         return f"T{len(data['takes']) + 1}"

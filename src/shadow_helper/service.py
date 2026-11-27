@@ -31,8 +31,6 @@ class ServiceError(Exception):
         self.extra = extra
 
 
-def _file_url(scene: str, label: str, file: str) -> str:
-    return f"/files/{scene}/{label}/{file}"
 
 
 def _image_mark(path: Path) -> str:
@@ -282,7 +280,7 @@ class Service:
             if i.get("shot") == label and i["kind"] in prompts.ANCHOR_KINDS and i.get("file") and i.get("status") == "ready"
         ]
         best = next((i for i in reversed(anchors) if i.get("use")), anchors[-1] if anchors else None)
-        return _file_url(record["scene"], record["label"], best["file"]) if best else None
+        return self._file_url(record["scene"], record["label"], best["file"]) if best else None
 
     async def scene_shots(self, scene: str) -> dict[str, Any]:
         """씬의 컷과 샷을 그림과 함께 준다. 다른 컷의 샷을 가져올 때 보고 고르기 위한 목록이다."""
@@ -362,12 +360,24 @@ class Service:
         original.replace(target)
         return target
 
+    def _file_url(self, scene: str, label: str, file: str) -> str:
+        """컷 폴더 파일의 주소. 끝에 파일 표시(크기-수정 시각)를 붙인다.
+
+        같은 이름으로 다시 받거나 덮어쓴 파일을 브라우저가 기억해 둔 옛 그림으로 보여 주지 않게 한다.
+        """
+        url = f"/files/{scene}/{label}/{file}"
+        try:
+            mark = _image_mark(self.store.resolve(scene, label, file))
+        except ValueError:
+            return url
+        return url if mark == "missing" else f"{url}?v={mark}"
+
     def _thumb_url(self, record: dict[str, Any], summary: dict[str, Any]) -> str | None:
         input_id = summary.get("thumb_input")
         if not input_id:
             return None
         item = next((i for i in record["inputs"] if i["id"] == input_id), None)
-        return _file_url(record["scene"], record["label"], item["file"]) if item and item.get("file") else None
+        return self._file_url(record["scene"], record["label"], item["file"]) if item and item.get("file") else None
 
     def _start_seconds(self, record: dict[str, Any], base_version: int | None, base_take: str | None) -> int:
         """작업자가 길이를 정하지 않았을 때의 출발값: 고치는 초안·테이크의 길이, 없으면 콘티 합."""
@@ -436,7 +446,7 @@ class Service:
         label = record["label"]
         mode = prompts.infer_mode(record)
         for item in record["inputs"]:
-            item["url"] = _file_url(scene, label, item["file"]) if item.get("file") else None
+            item["url"] = self._file_url(scene, label, item["file"]) if item.get("file") else None
             item["label"] = prompts.KIND_LABEL.get(item["kind"], item["kind"])
         refs = prompts.ordered_refs(record, mode)
         tags = {ref["input_id"]: ref["tag"] for ref in refs}
@@ -444,7 +454,7 @@ class Service:
             item["tag"] = tags.get(item["id"])
         previous_prompt = ""
         for take in record["takes"]:
-            take["url"] = _file_url(scene, label, take["file"]) if take.get("file") else None
+            take["url"] = self._file_url(scene, label, take["file"]) if take.get("file") else None
             take["diff"] = prompts.diff(previous_prompt, take["prompt_en"]) if previous_prompt else []
             previous_prompt = take["prompt_en"]
         for take in record["takes"]:
@@ -463,7 +473,7 @@ class Service:
                 take.get("draft") and take["status"] == "done" and take.get("asset_id") and final.get("status") not in ("queued", "running", "done") and take["final_days_left"] != 0
             )
             if take.get("draft_file"):
-                take["draft_url"] = _file_url(scene, label, take["draft_file"])
+                take["draft_url"] = self._file_url(scene, label, take["draft_file"])
         for shot in record["shots"]:
             origin_cut, origin_label = structure.origin_of(record, shot)
             shot["own"] = origin_cut == record["cut"]
@@ -538,6 +548,8 @@ class Service:
         have = {i.get("source_ref") for i in existing["inputs"] if i.get("source_ref")}
         client = self._mk()
         downloads: list[dict[str, Any]] = []
+        # 샷마다 master-keyframe이 지금 내놓는 앵커샷·원본 영상. 여기 없는 옛 판은 다시 가져올 때 끈다.
+        current: dict[str, set[str]] = {}
         try:
             detail = await client.scene(scene)
             self._scene_cache[scene] = (time.monotonic(), detail)
@@ -565,6 +577,8 @@ class Service:
                 # 이 샷에 나오는 캐릭터(확정된 샷 관찰 기준). 없으면 빈 목록.
                 shot["characters"] = (shot["summary"] or {}).pop("characters", None) or []
                 shots.append(shot)
+                video = mk.source_video(resources)
+                current[label] = {f"mk:artifact:{a}" for a in (artifact_id, (video or {}).get("id")) if a}
                 if artifact_id and f"mk:artifact:{artifact_id}" not in have:
                     content, media_type = await client.artifact_content(artifact_id)
                     downloads.append(
@@ -579,7 +593,6 @@ class Service:
                             "use": True,
                         }
                     )
-                video = mk.source_video(resources)
                 if video and f"mk:artifact:{video['id']}" not in have:
                     content, media_type = await client.artifact_content(video["id"])
                     downloads.append(
@@ -702,6 +715,26 @@ class Service:
                 relative = self._write_input_file(scene, cut, name, content)
                 meta = media.info(self.store.resolve(scene, cut, relative))
                 self._add_input(data, file=relative, source="master-keyframe", meta=meta, **item)
+            # master-keyframe에서 새 판으로 바뀐 앵커샷·원본 영상은 지우지 않고 끄기만 한다(전처리한 결과도 함께).
+            # 작업자가 일부러 옛 판을 쓰려면 다시 켜면 된다.
+            old = {
+                i["id"]
+                for i in data["inputs"]
+                if i.get("source") == "master-keyframe"
+                and i.get("shot") in current
+                and str(i.get("source_ref") or "").startswith("mk:artifact:")
+                and i["source_ref"] not in current[i["shot"]]
+            }
+            while True:
+                more = {i["id"] for i in data["inputs"] if i.get("parent") in old and i["id"] not in old}
+                if not more:
+                    break
+                old |= more
+            for i in data["inputs"]:
+                if i["id"] in old and not i.get("superseded"):
+                    i["use"] = False
+                    i["superseded"] = True
+                    i["title"] = f"{i.get('title') or prompts.KIND_LABEL.get(i['kind'], i['kind'])} · master-keyframe 이전 판"
             structure.sync_order(data)
 
         self.store.mutate(scene, cut, apply)
@@ -1949,7 +1982,7 @@ class Service:
                 takes = [
                     {
                         "id": t["id"],
-                        "url": _file_url(scene, label, t["file"]),
+                        "url": self._file_url(scene, label, t["file"]),
                         "seconds": (t.get("meta") or {}).get("duration") or t.get("seconds"),
                         "resolution": t.get("resolution"),
                         "memo": t.get("memo") or "",
