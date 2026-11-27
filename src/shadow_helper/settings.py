@@ -24,7 +24,7 @@ EFFORTS = {
 # 팀이 올려 둔 Morphic 로그인용 앱 등록 문서(client metadata). 설정이 비어 있으면 이 주소를 쓴다.
 # 주소를 옮기면 여기만 바꾸면 되고, 작업자마다 한 번 다시 로그인해야 한다. (README "Morphic 연결")
 MORPHIC_CLIENT_ID_URL_DEFAULT = (
-    "https://gist.githack.com/cmgeugene/ee4ac253e1dd72cc8382bf88a975e986/raw/shadow-helper-client.json"
+    "https://cmgeugene.github.io/shadow-helper-client/shadow-helper-client.json"
 )
 
 DEFAULTS: dict[str, Any] = {

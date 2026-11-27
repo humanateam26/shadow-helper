@@ -240,10 +240,10 @@ Morphic 공식 MCP(`https://mcp.morphic.com/mcp`)를 앱이 직접 부릅니다.
 Morphic 로그인은 앱을 **공개 주소의 JSON 문서(client metadata)** 로 식별합니다. 팀이 올려 둔 문서의 주소가 앱에 기본값으로 들어 있습니다(`src/shadow_helper/settings.py`의 `MORPHIC_CLIENT_ID_URL_DEFAULT`).
 
 ```
-https://gist.githack.com/cmgeugene/ee4ac253e1dd72cc8382bf88a975e986/raw/shadow-helper-client.json
+https://cmgeugene.github.io/shadow-helper-client/shadow-helper-client.json
 ```
 
-이 문서는 공개 gist이고, gist를 JSON 형식으로 내주는 외부 중계 서비스(githack)를 거칩니다. 그 서비스가 멈추면 로그인이 안 됩니다. 팀 전체가 쓰기 전에 GitHub Pages나 회사 서버로 옮기는 편이 안전합니다.
+이 문서는 공개 저장소 [cmgeugene/shadow-helper-client](https://github.com/cmgeugene/shadow-helper-client)에 있고 GitHub Pages로 내보냅니다(2026-11-27, 이전에는 gist를 외부 중계 서비스 githack으로 내보냈습니다).
 
 문서를 옮기거나 새로 만들 때(관리자만):
 
@@ -253,7 +253,7 @@ https://gist.githack.com/cmgeugene/ee4ac253e1dd72cc8382bf88a975e986/raw/shadow-h
 
 Morphic이 문서를 거절하는 경우(2026-11-24 확인):
 
-- gist의 raw 주소(`gist.githubusercontent.com`)는 `text/plain`으로 내주기 때문에 거절됩니다.
+- GitHub의 raw 주소(`raw.githubusercontent.com`, `gist.githubusercontent.com`)는 `text/plain`으로 내주기 때문에 거절됩니다. GitHub에서는 Pages만 됩니다.
 - 문서 안의 `client_id`가 실제로 읽힌 주소와 다르면 거절됩니다.
 
 포트를 8765가 아닌 값으로 바꿔 쓰면 문서의 `redirect_uris`도 같이 바꿔야 합니다.
