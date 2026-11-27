@@ -7,10 +7,14 @@ MCP SDK는 저장소에서 읽은 토큰의 만료 시각을 몰라 만료된 �
 
 from __future__ import annotations
 
+import asyncio
+import json
 import time
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
+from urllib.parse import parse_qsl
 
+import httpx
 import pytest
 from mcp.shared.auth import OAuthClientInformationFull, OAuthMetadata, OAuthToken
 
@@ -85,15 +89,36 @@ async def test_an_expired_or_old_format_token_is_refreshed_before_use(monkeypatc
     assert context.is_token_valid() is False and context.can_refresh_token() is True
 
 
-async def test_a_rejected_token_is_refreshed_once_before_asking_to_log_in(monkeypatch, tmp_path):
-    client, store = logged_in(monkeypatch, tmp_path)
-    store.data["morphic-tokens-expires"] = str(time.time() + 1800)
-    seen: list[float | None] = []
+class TokenServer:
+    """Morphic 토큰 주소 흉내. 실제처럼 갱신할 때마다 리프레시 토큰을 새것으로 바꾸고, 한 번 쓴 것은 거절한다."""
+
+    def __init__(self, current: str = "refresh") -> None:
+        self.current = current
+        self.hits: list[dict[str, str]] = []
+
+    def transport(self) -> httpx.MockTransport:
+        async def handle(request: httpx.Request) -> httpx.Response:
+            await asyncio.sleep(0.01)  # 동시에 들어온 다른 호출이 끼어들 틈
+            form = dict(parse_qsl(request.content.decode()))
+            self.hits.append(form)
+            assert str(request.url) == "https://api.morphic.com/v1/oauth/token"
+            if form.get("grant_type") != "refresh_token" or form.get("refresh_token") != self.current:
+                return httpx.Response(400, json={"error": "invalid_grant", "error_description": "refresh token is not valid"})
+            self.current = f"refresh-{len(self.hits)}"
+            return httpx.Response(200, json={"access_token": f"access-{len(self.hits)}", "token_type": "Bearer", "expires_in": 3600, "refresh_token": self.current, "scope": morphic.SCOPES})
+
+        return httpx.MockTransport(handle)
+
+
+def ok_session(seen: list[str] | None = None, *, reject_first: bool = False, store=None):
+    calls = {"n": 0}
 
     @asynccontextmanager
     async def session():
-        seen.append(store.expires_at())
-        if len(seen) == 1:
+        calls["n"] += 1
+        if seen is not None and store is not None:
+            seen.append(json.loads(store.data["morphic-tokens"])["access_token"])
+        if reject_first and calls["n"] == 1:
             raise morphic.NeedsLogin()
 
         async def call_tool(*_args, **_kwargs):
@@ -101,9 +126,62 @@ async def test_a_rejected_token_is_refreshed_once_before_asking_to_log_in(monkey
 
         yield SimpleNamespace(call_tool=call_tool)
 
-    monkeypatch.setattr(client, "_session", session)
+    return session
+
+
+async def test_concurrent_calls_refresh_an_expired_token_only_once(monkeypatch, tmp_path):
+    """접근 토큰이 끝난 순간 여러 호출이 동시에 갱신하면, 이미 쓴 리프레시 토큰을 다시 내밀어 로그인이 통째로 무효가 됐다."""
+    client, store = logged_in(monkeypatch, tmp_path)
+    store.data["morphic-tokens-expires"] = "1"
+    server = TokenServer()
+    monkeypatch.setattr(client, "_token_transport", server.transport())
+    monkeypatch.setattr(client, "_session", ok_session())
+
+    results = await asyncio.gather(*[client.call("get_generation_status", {"generation_id": str(i)}) for i in range(6)])
+    assert results == [{"ok": True}] * 6
+    assert len(server.hits) == 1, "동시에 여러 호출이 와도 갱신은 한 번"
+    saved = json.loads(store.data["morphic-tokens"])
+    assert saved["refresh_token"] == server.current == "refresh-1" and saved["access_token"] == "access-1"
+    assert store.expires_at() > time.time() + 3000
+    assert server.hits[0]["client_id"] == CLIENT.client_id and server.hits[0]["resource"] == morphic.MCP_URL
+
+    # 아직 유효하면 갱신하지 않는다
+    await client.call("get_credit_balance", {})
+    assert len(server.hits) == 1
+
+
+async def test_a_rejected_token_is_refreshed_once_before_asking_to_log_in(monkeypatch, tmp_path):
+    client, store = logged_in(monkeypatch, tmp_path)
+    store.data["morphic-tokens-expires"] = str(time.time() + 1800)
+    server = TokenServer()
+    monkeypatch.setattr(client, "_token_transport", server.transport())
+    seen: list[str] = []
+    monkeypatch.setattr(client, "_session", ok_session(seen, reject_first=True, store=store))
     assert await client.call("get_credit_balance", {}) == {"ok": True}
-    assert seen[1] == 1, "두 번째 시도는 만료로 표시해 갱신하게 한다"
+    assert seen == ["access", "access-1"], "거절당하면 만료 시각 전이라도 한 번 갱신하고 다시 한다"
+    assert len(server.hits) == 1
+
+    # 거절당한 사이 다른 호출이 이미 갱신했으면 또 갱신하지 않는다(이미 쓴 리프레시 토큰을 다시 내밀지 않는다)
+    client, store = logged_in(monkeypatch, tmp_path)
+    store.data["morphic-tokens-expires"] = str(time.time() + 1800)
+    server = TokenServer()
+    monkeypatch.setattr(client, "_token_transport", server.transport())
+    rejected = json.loads(store.data["morphic-tokens"])["refresh_token"]
+    store.data["morphic-tokens"] = TOKEN.model_copy(update={"access_token": "access-new", "refresh_token": "refresh-new"}).model_dump_json()
+    await client._refresh_if_needed(rejected=rejected)
+    assert server.hits == []
+
+
+async def test_a_dead_refresh_token_clears_the_login(monkeypatch, tmp_path):
+    client, store = logged_in(monkeypatch, tmp_path)
+    store.data["morphic-tokens-expires"] = "1"
+    server = TokenServer(current="someone-else")
+    monkeypatch.setattr(client, "_token_transport", server.transport())
+    monkeypatch.setattr(client, "_session", ok_session())
+    with pytest.raises(morphic.NeedsLogin):
+        await client.call("get_credit_balance", {})
+    assert not store.has_tokens(), "쓸 수 없는 토큰을 남겨 두면 화면이 계속 로그인됨으로 보인다"
+    assert "invalid_grant" in client.status()["login_error"]
 
     client, store = logged_in(monkeypatch, tmp_path, refresh=False)
     tries: list[int] = []

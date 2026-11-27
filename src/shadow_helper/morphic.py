@@ -282,6 +282,7 @@ class Morphic:
         self._login_task: asyncio.Task | None = None
         self.login_url: str | None = None
         self.login_error: str | None = None
+        self._refresh_lock: asyncio.Lock | None = None
 
     # 로그인 -----------------------------------------------------------------
     def status(self) -> dict[str, Any]:
@@ -393,18 +394,79 @@ class Morphic:
                 raise NotConfigured()
             raise NeedsLogin()
         for attempt in (1, 2):
+            # 갱신은 연결을 열기 전에 앱 전체에서 한 번에 하나만 한다. 그래서 SDK는 늘 유효한 토큰을 받고 스스로 갱신하지 않는다.
+            await self._refresh_if_needed()
+            used = await self.store.get_tokens()
             try:
                 async with self._session() as session:
                     result = await session.call_tool(tool, arguments, read_timeout_seconds=timedelta(seconds=read_timeout_s))
                 return _payload(result)
             except NeedsLogin:
-                # 만료 시각 전인데 Morphic이 토큰을 거절한 경우: 만료로 표시하고 리프레시 토큰으로 한 번 더 한다.
-                # 리프레시 토큰까지 끝났으면 그때는 정말 다시 로그인해야 한다.
+                # 만료 시각 전인데 Morphic이 토큰을 거절한 경우: 리프레시 토큰으로 한 번 갱신하고 다시 한다.
+                # 그 사이 다른 호출이 이미 갱신했으면 그 토큰으로 다시 할 뿐 또 갱신하지 않는다.
                 if attempt == 1 and self.store.can_refresh():
-                    self.store.mark_expired()
+                    await self._refresh_if_needed(rejected=used.refresh_token if used else None)
                     continue
                 raise
         raise NeedsLogin()
+
+    # 접근 토큰이 이만큼도 남지 않았으면 연결 전에 갱신한다(저장된 만료 시각은 이미 1분 일찍 잡혀 있다).
+    REFRESH_AHEAD_S = 120
+    _token_transport: httpx.AsyncBaseTransport | None = None  # 테스트에서 토큰 서버를 바꿔 끼운다
+
+    async def _refresh_if_needed(self, *, rejected: str | None = None) -> None:
+        """리프레시 토큰으로 접근 토큰을 갱신한다. 앱 안에서 동시에 하나만 한다.
+
+        Morphic은 갱신할 때마다 리프레시 토큰을 새것으로 바꾼다. 생성 작업마다 30초 간격으로 상태를 묻고 화면도 따로
+        호출하므로, 접근 토큰이 끝나는 순간 여러 호출이 같은 리프레시 토큰으로 동시에 갱신했다. 첫 갱신 뒤 나머지는
+        이미 쓴 리프레시 토큰을 내민 셈이 되어 Morphic이 그 로그인의 리프레시 토큰을 무효로 만들었고
+        ("invalid_grant: refresh token is not valid"), 몇 시간마다 로그인이 풀렸다(2026-11-27).
+
+        rejected: 이 리프레시 토큰을 가진 토큰이 거절됐으니 만료 시각과 상관없이 갱신한다. 저장된 리프레시 토큰이
+        이미 바뀌었으면(다른 호출이 갱신함) 그대로 둔다.
+        """
+        if self._refresh_lock is None:
+            self._refresh_lock = asyncio.Lock()
+        async with self._refresh_lock:
+            tokens = await self.store.get_tokens()
+            client = await self.store.get_client_info()
+            if not tokens or not tokens.refresh_token or not client:
+                return
+            if rejected is not None:
+                if tokens.refresh_token != rejected:
+                    return
+            else:
+                expires = self.store.expires_at()
+                if expires is not None and expires > time.time() + self.REFRESH_AHEAD_S:
+                    return
+            metadata = await RefreshingProvider._metadata()
+            data = {
+                "grant_type": "refresh_token",
+                "refresh_token": tokens.refresh_token,
+                "client_id": client.client_id,
+                "resource": MCP_URL,
+            }
+            try:
+                async with httpx.AsyncClient(timeout=30.0, transport=self._token_transport) as http:
+                    response = await http.post(str(metadata.token_endpoint), data=data)
+            except httpx.HTTPError as error:
+                raise MorphicError(f"Morphic 로그인을 갱신하지 못했습니다(연결 실패): {error}") from error
+            if response.status_code != 200:
+                try:
+                    body = response.json()
+                    reason = f"{body.get('error', '')}: {body.get('error_description', '')}".strip(": ")
+                except ValueError:
+                    reason = response.text[:200]
+                if response.status_code in (400, 401):
+                    # 리프레시 토큰이 끝났거나 무효다. 남겨 두면 화면이 계속 "로그인됨"으로 보이므로 지운다.
+                    self.store.clear()
+                    self.login_error = f"Morphic 로그인이 끝났습니다. 다시 로그인해 주세요. (갱신 거절 {response.status_code} {reason})"
+                    raise NeedsLogin()
+                raise MorphicError(f"Morphic 로그인을 갱신하지 못했습니다: {response.status_code} {reason}")
+            new = OAuthToken.model_validate_json(response.content)
+            if not new.refresh_token:
+                new = new.model_copy(update={"refresh_token": tokens.refresh_token})
+            await self.store.set_tokens(new)
 
     async def list_projects(self, query: str = "", limit: int = 50) -> list[dict[str, Any]]:
         arguments: dict[str, Any] = {"limit": min(max(limit, 1), 50)}
