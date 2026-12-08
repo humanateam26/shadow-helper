@@ -22,10 +22,12 @@ from typing import Any
 import httpx
 from mcp.server.fastmcp import Context, FastMCP
 
-from . import paths
+from . import paths, ports
 
-PORT = int(os.environ.get("SHADOW_HELPER_PORT", "8765"))
-BASE = f"http://127.0.0.1:{PORT}"
+# 앱 포트는 정해 두지 않는다. 켜진 앱이 기록한 포트(app.port)와 8765~8769를 물어 찾는다(ports.py).
+# SHADOW_HELPER_PORT를 주면 그 포트만 쓴다.
+FIXED_PORT = int(os.environ["SHADOW_HELPER_PORT"]) if os.environ.get("SHADOW_HELPER_PORT") else None
+_base: str | None = None  # 마지막으로 찾은 앱 주소
 
 INSTRUCTIONS = """SHADOW Helper: Seedance 2.5 2D 애니메이션 작업(자료 → 전처리 → 프롬프트 → 생성 → 채택)을 컷 단위로 진행한다.
 순서: status → list_cuts → fetch_materials → prep(업스케일·블록아웃) → wait → 프롬프트 초안 → estimate → generate → wait → review_take.
@@ -42,18 +44,31 @@ mcp = FastMCP("shadow-helper", instructions=INSTRUCTIONS, log_level="WARNING")
 
 
 # 앱(백엔드) 연결 ---------------------------------------------------------------
-async def _alive(client: httpx.AsyncClient) -> bool:
+async def _alive(client: httpx.AsyncClient, base: str) -> bool:
     try:
-        return (await client.get("/api/header", timeout=2.0)).status_code == 200
-    except httpx.HTTPError:
+        response = await client.get(f"{base}/api/header", timeout=2.0)
+        return response.status_code == 200 and ports.is_app(response.json())
+    except (httpx.HTTPError, ValueError):
         return False
+
+
+async def _find_app(client: httpx.AsyncClient) -> str | None:
+    """켜져 있는 앱의 주소. 지난번 주소가 살아 있으면 그대로 쓴다."""
+    global _base
+    if _base and await _alive(client, _base):
+        return _base
+    port = await ports.find_running_async(client, fixed=FIXED_PORT)
+    _base = f"http://127.0.0.1:{port}" if port else None
+    return _base
 
 
 def _start_app() -> None:
     """앱을 이 MCP 프로세스와 따로 살게 켠다. 대화가 끝나도 생성 확인이 이어지게 하기 위해서다."""
     log = paths.home_dir() / "app.log"
     log.parent.mkdir(parents=True, exist_ok=True)
-    command = [sys.executable, "-m", "shadow_helper", "--no-browser", "--port", str(PORT)]
+    command = [sys.executable, "-m", "shadow_helper", "--no-browser"]
+    if FIXED_PORT:
+        command += ["--port", str(FIXED_PORT)]
     with open(log, "ab") as out:
         options: dict[str, Any] = {"stdin": subprocess.DEVNULL, "stdout": out, "stderr": out}
         if os.name != "nt":
@@ -68,17 +83,17 @@ def _start_app() -> None:
 
 
 async def _client() -> httpx.AsyncClient:
-    client = httpx.AsyncClient(base_url=BASE, timeout=httpx.Timeout(120.0, connect=5.0))
-    if await _alive(client):
-        return client
-    _start_app()
-    deadline = time.monotonic() + 25
-    while time.monotonic() < deadline:
-        await asyncio.sleep(0.5)
-        if await _alive(client):
-            return client
-    await client.aclose()
-    raise RuntimeError(f"SHADOW Helper 앱을 켜지 못했습니다. 로그: {paths.home_dir() / 'app.log'}")
+    async with httpx.AsyncClient() as probe:
+        base = await _find_app(probe)
+        if not base:
+            _start_app()
+            deadline = time.monotonic() + 25
+            while not base and time.monotonic() < deadline:
+                await asyncio.sleep(0.5)
+                base = await _find_app(probe)
+    if not base:
+        raise RuntimeError(f"SHADOW Helper 앱을 켜지 못했습니다. 로그: {paths.home_dir() / 'app.log'}")
+    return httpx.AsyncClient(base_url=base, timeout=httpx.Timeout(120.0, connect=5.0))
 
 
 async def _call(method: str, path: str, *, params: dict | None = None, body: Any = None) -> Any:
@@ -239,7 +254,7 @@ async def status() -> str:
             },
             "prompt_cli": {"cli": cli, "model": (settings.get("models") or {}).get(cli), "effort": (settings.get("efforts") or {}).get(cli)},
             "skills": settings.get("skills"),
-            "app": BASE,
+            "app": _base,
         }
     )
 
@@ -558,7 +573,7 @@ async def morphic_projects(query: str = "") -> str:
 async def open_app(scene: str = "", cut: int | None = None, page: str = "") -> str:
     """작업자 브라우저에 앱 화면을 연다. scene과 cut을 주면 그 컷, page는 log | settings | reel(scene의 컷을 이어 보는 화면)."""
     await (await _client()).aclose()
-    target = BASE + "/"
+    target = f"{_base}/"
     if page in ("log", "settings"):
         target += f"#/{page}"
     elif page == "reel" and scene:
