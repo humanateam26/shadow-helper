@@ -30,7 +30,7 @@ Seedance 2.5로 2D 애니메이션 컷을 만드는 작업을 한곳에서 진�
 1. Claude 데스크톱 앱을 켜고 **Code** 탭으로 갑니다. 채팅이 아니라 Code 탭이어야 Claude가 이 PC에 설치할 수 있습니다.
 2. 폴더를 고르라고 하면 내 사용자 폴더(`C:\Users\내이름`)를 고릅니다.
 3. 이렇게 보냅니다. Codex(ChatGPT)도 쓰면 "Codex도 같이"라고 덧붙입니다.
-   > https://github.com/cmgeugene/shadow-helper 설치해 줘
+   > https://github.com/humanateam26/shadow-helper 설치해 줘
 4. Claude가 명령 실행을 허락해 달라고 하면 허용합니다.
 5. 끝나면 Claude가 알려 주는 **직접 할 일**을 합니다. 보통 이 셋이고, 사내 공유 드라이브(H:)가 연결되어 있지 않으면 그것도 알려 줍니다(팀 폴더에서 서버 주소와 스킬을 받습니다).
    - Claude Code 로그인(브라우저에서 Claude 계정으로)
@@ -46,7 +46,7 @@ Seedance 2.5로 2D 애니메이션 컷을 만드는 작업을 한곳에서 진�
 `scripts\install.ps1`이 아래를 다 해 주므로 보통은 위처럼 Claude에게 맡기면 됩니다. 손으로 할 때 필요한 것: Windows, [uv](https://docs.astral.sh/uv/), ffmpeg(영상 길이 확인용, 없어도 동작), 그리고 프롬프트를 만들 CLI 하나 이상.
 
 ```powershell
-git clone https://github.com/cmgeugene/shadow-helper.git
+git clone https://github.com/humanateam26/shadow-helper.git
 ```
 
 ```powershell
