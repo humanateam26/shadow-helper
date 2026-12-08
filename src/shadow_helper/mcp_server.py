@@ -16,10 +16,11 @@ import subprocess
 import sys
 import time
 import webbrowser
+from datetime import datetime
 from typing import Any
 
 import httpx
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import Context, FastMCP
 
 from . import paths
 
@@ -28,6 +29,7 @@ BASE = f"http://127.0.0.1:{PORT}"
 
 INSTRUCTIONS = """SHADOW Helper: Seedance 2.5 2D 애니메이션 작업(자료 → 전처리 → 프롬프트 → 생성 → 채택)을 컷 단위로 진행한다.
 순서: status → list_cuts → fetch_materials → prep(업스케일·블록아웃) → wait → 프롬프트 초안 → estimate → generate → wait → review_take.
+기다리기: prep·draft_with_cli·generate·finalize_take는 배경에서 돈다(생성은 보통 몇 분). 그 뒤에는 wait를 done=true가 될 때까지 바로 반복해 부르고, 그 사이 턴을 끝내거나 사용자에게 기다릴지 묻지 않는다. 끝나면 결과(테이크 파일·오류)를 알려 준다. 같은 작업이 30분 넘게 running이면 멈추고 사용자에게 알린다.
 한 번에 생성할 샷은 작업자가 정한다(edit_shots): 컷의 일부 샷만, 또는 다른 컷의 샷을 붙여서. 테이크는 담은 샷을 기록하고 채택도 그 단위다.
 씬의 채택본을 편집 프로그램으로 넘길 때는 export_scene.
 프롬프트 초안은 두 가지 중 하나로 만든다. (1) get_brief로 스킬 파일 경로와 요청문을 받아 직접 스킬을 읽고 쓴 뒤 save_draft, (2) draft_with_cli로 작업자 PC의 CLI에 맡긴다.
@@ -354,22 +356,63 @@ async def prep(scene: str, cut: int, operation: str, input_id: str, options: dic
     """depth-your-3d 전처리를 시작한다. operation: upscale(앵커 이미지) | denoise(앵커 이미지) | blockout(프리비즈 영상 → depth+클레이).
     options 예: {"scale": 4}. 끝나면 결과가 원본 대신 레퍼런스로 들어간다. 진행은 wait로 기다린다."""
     body = {"operation": operation, "input_id": input_id, "options": options}
-    return _dump(_cut_view(await _call("POST", _path(scene, cut, "/prep"), body=body)))
+    return _dump({**_cut_view(await _call("POST", _path(scene, cut, "/prep"), body=body)), "next": NEXT_WAIT})
+
+
+# 한 번의 wait가 기다리는 최대 시간. 일부 클라이언트는 60초 안팎에서 도구 호출을 끊으므로 그 아래로 두고,
+# 대신 끝날 때까지 다시 부르게 한다(INSTRUCTIONS, NEXT_WAIT).
+WAIT_MAX_S = 50
+NEXT_WAIT = "wait를 done=true까지 바로 반복한다(사용자에게 묻지 않는다)"
+
+
+def _minutes_since(iso: str | None) -> int | None:
+    try:
+        return int((datetime.now().astimezone() - datetime.fromisoformat(iso)).total_seconds() // 60) if iso else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _wait_result(data: dict[str, Any], waited_s: int) -> dict[str, Any]:
+    """wait의 응답. 아직 돌고 있으면 짧게(여러 번 부르므로 컨텍스트를 아낀다), 끝났으면 컷 상태 전체."""
+    activities = data.get("activities", [])
+    running = [a for a in activities if a["status"] == "running"]
+    if running:
+        return _clean(
+            {
+                "done": False,
+                "waited_s": waited_s,
+                "running": [
+                    {"title": a["title"], "stage": a.get("stage"), "progress": a.get("progress"), "minutes": _minutes_since(a.get("started_at"))}
+                    for a in running
+                ],
+                "next": NEXT_WAIT,
+            }
+        )
+    view = {"done": True, **_cut_view(data)}
+    failed = [f"{a['title']}: {a['error']}" for a in activities[:3] if a["status"] == "error"]
+    if failed:
+        view["recent_errors"] = failed
+    return view
 
 
 @mcp.tool(structured_output=False)
-async def wait(scene: str, cut: int, seconds: int = 50) -> str:
-    """이 컷의 진행 중 작업(전처리·CLI 초안·생성)이 끝날 때까지 최대 seconds초(≤50) 기다린 뒤 컷 상태를 돌려준다. running이 남아 있으면 다시 부른다."""
-    deadline = time.monotonic() + max(0, min(int(seconds), 50))
+async def wait(scene: str, cut: int, ctx: Context, seconds: int = WAIT_MAX_S) -> str:
+    """이 컷의 진행 중 작업(전처리·CLI 초안·생성·1080p 완성)을 한 번에 최대 seconds초(≤50) 기다린다.
+    done=false면 바로 다시 부른다. 생성은 보통 몇 분 걸리며, 끝날 때까지 턴을 끝내거나 사용자에게 기다릴지 묻지 않는다.
+    done=true면 컷 상태 전체(테이크 파일, recent_errors)를 준다."""
+    limit = max(0, min(int(seconds), WAIT_MAX_S))
+    started = time.monotonic()
     while True:
         data = await _call("GET", _path(scene, cut))
-        busy = any(a["status"] == "running" for a in data.get("activities", []))
-        if not busy or time.monotonic() >= deadline:
-            view = _cut_view(data)
-            failed = [f"{a['title']}: {a['error']}" for a in data.get("activities", [])[:3] if a["status"] == "error"]
-            if failed:
-                view["recent_errors"] = failed
-            return _dump(view)
+        waited = int(time.monotonic() - started)
+        result = _wait_result(data, waited)
+        if result["done"] or waited >= limit:
+            return _dump(result)
+        try:  # 진행 알림을 받는 클라이언트에는 지금 단계를 보여 준다
+            first = result["running"][0]
+            await ctx.report_progress(waited, limit, f"{first['title']} {first.get('stage') or ''}".strip())
+        except Exception:  # noqa: BLE001 - 알림은 덤이다
+            pass
         await asyncio.sleep(2.0)
 
 
@@ -414,7 +457,7 @@ async def draft_with_cli(
     if effort is not None:
         body["effort"] = effort
     data = await _call("POST", _path(scene, cut, "/drafts/run"), body=body)
-    return _out({"started": data["activity"]["title"], "with": data["activity"]["stage"], "next": "wait"})
+    return _out({"started": data["activity"]["title"], "with": data["activity"]["stage"], "next": NEXT_WAIT})
 
 
 @mcp.tool(structured_output=False)
@@ -427,7 +470,7 @@ async def finalize_take(scene: str, cut: int, take: str, confirmed_credits: int 
     if confirmed_credits is None:
         return _out(await _call("GET", path))
     data = await _call("POST", path, body={"confirmed_credits": confirmed_credits})
-    return _out({"take": data["take"], "status": data["final"]["status"], "credits_estimated": data["final"]["credits_estimated"], "next": "wait"})
+    return _out({"take": data["take"], "status": data["final"]["status"], "credits_estimated": data["final"]["credits_estimated"], "next": NEXT_WAIT})
 
 
 @mcp.tool(structured_output=False)
@@ -447,7 +490,7 @@ async def generate(
     body = {"confirmed_credits": confirmed_credits, "draft_version": draft_version, "resolution": resolution or None, "seconds": seconds, "force_refs": force_refs, "draft_mode": draft}
     data = await _call("POST", _path(scene, cut, "/generate"), body=body)
     take = data["take"]
-    return _out({"take": take["id"], "status": take["status"], "credits_estimated": take["credits_estimated"], "project": take["project_name"], "next": "wait"})
+    return _out({"take": take["id"], "status": take["status"], "credits_estimated": take["credits_estimated"], "project": take["project_name"], "next": NEXT_WAIT})
 
 
 @mcp.tool(structured_output=False)

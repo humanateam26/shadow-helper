@@ -69,6 +69,25 @@ def test_agent_view_is_compact(client):
     assert "conti" in mcp_server._cut_view(cut, prompts=True)
 
 
+
+def test_wait_keeps_going_until_the_work_is_done(client):
+    """생성처럼 몇 분 걸리는 일: 돌고 있는 동안은 짧게 '다시 부르라'고만 하고, 끝나면 컷 상태 전체를 준다."""
+    cut = client.post("/api/cuts/S17/3/materials").json()
+    running = {**cut, "activities": [{"title": "T1 생성", "status": "running", "stage": "Morphic 생성 중", "progress": None, "started_at": "2026-12-08T10:00:00+09:00"}]}
+    still = mcp_server._wait_result(running, 50)
+    assert still["done"] is False and still["running"][0]["title"] == "T1 생성"
+    assert "반복" in still["next"] and "takes" not in still
+    assert len(json.dumps(still, ensure_ascii=False)) < 400, "여러 번 부르므로 짧아야 한다"
+    failed = {**cut, "activities": [{"title": "T1 생성", "status": "error", "error": "크레딧 부족"}]}
+    done = mcp_server._wait_result(failed, 12)
+    assert done["done"] is True and done["recent_errors"] == ["T1 생성: 크레딧 부족"] and "reference_order" in done
+
+
+async def test_wait_tool_does_not_ask_the_agent_for_its_context():
+    tools = {t.name: t for t in await mcp_server.mcp.list_tools()}
+    assert set(tools["wait"].inputSchema["properties"]) == {"scene", "cut", "seconds"}
+    assert "반복" in mcp_server.INSTRUCTIONS
+
 def test_windows_connection_reset_noise_is_quiet():
     """브라우저가 연결을 먼저 끊을 때 Windows asyncio가 남기는 ConnectionResetError(10054) 잡음만 넘기고, 다른 오류는 그대로 남긴다."""
     import asyncio
