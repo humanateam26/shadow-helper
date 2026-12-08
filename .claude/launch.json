@@ -18,18 +18,6 @@
       "runtimeExecutable": "uv",
       "runtimeArgs": ["run", "shadow-helper", "--demo", "--no-browser", "--port", "8766"],
       "port": 8766
-    },
-    {
-      "name": "depth-your-3d-local",
-      "runtimeExecutable": "C:\\Users\\me\\AppData\\Local\\ds-venv\\Scripts\\python.exe",
-      "runtimeArgs": ["-c", "import os, sys, runpy; os.chdir(r'D:\\Projects\\depth-your-3d'); sys.path.insert(0, os.getcwd()); runpy.run_module('server', run_name='__main__', alter_sys=True)"],
-      "env": {
-        "DS_BATCH": "4",
-        "DS_PORT": "8767",
-        "DS_HOST": "127.0.0.1",
-        "DS_DATA_DIR": "C:\\Users\\me\\AppData\\Local\\ds-data"
-      },
-      "port": 8767
     }
   ]
 }
