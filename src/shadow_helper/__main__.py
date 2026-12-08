@@ -44,6 +44,23 @@ def build_service(port: int, demo: bool):
     )
 
 
+def skills_line() -> str:
+    """켤 때 스킬을 어떻게 맞췄는지 한 줄로."""
+    from . import team
+
+    sync = team.last_sync
+    result = sync["result"]
+    if result == "team":
+        changes = len(sync["updated"]) + len(sync["removed"])
+        detail = f"바뀐 파일 {len(sync['updated'])}개 받음, {len(sync['removed'])}개 지움" if changes else "바뀐 것 없음, 이 PC 사본 사용"
+        return f"스킬: 팀 폴더와 맞춤 ({detail})"
+    if result == "cache":
+        return f"스킬: 팀 폴더({team.team_dir()})를 읽지 못해 마지막 사본을 씁니다"
+    if result == "none":
+        return f"스킬: 팀 폴더({team.team_dir()})를 읽지 못했고 사본도 없습니다. 사내 공유 드라이브를 연결한 뒤 다시 켜 주세요"
+    return "스킬: 데모·지정 폴더 사용"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="shadow-helper", description="SHADOW Helper 로컬 앱")
     parser.add_argument("--port", type=int, default=int(os.environ.get("SHADOW_HELPER_PORT", DEFAULT_PORT)))
@@ -61,6 +78,7 @@ def main() -> None:
     app = create_app(service)
     url = f"http://127.0.0.1:{args.port}/"
     print(f"SHADOW Helper{' (데모)' if args.demo else ''}: {url}")
+    print(skills_line())
     if not args.no_browser:
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
     uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")

@@ -13,7 +13,7 @@ def no_team_folder(tmp_path, monkeypatch):
     monkeypatch.setenv("SHADOW_HELPER_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("SHADOW_HELPER_TEAM_DIR", str(tmp_path / "no-team"))
     monkeypatch.setenv("SHADOW_HELPER_SKILLS", str(paths.demo_skills_dir()))
-    team._last_sync.update(at=0.0, result=None)
+    team.last_sync.update(result=None, updated=[], removed=[])
 
 
 def fast_cli(cli: str, prompt: str, **_):

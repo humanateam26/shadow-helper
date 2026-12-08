@@ -1252,7 +1252,7 @@ function renderSettings() {
   // 스킬, 기본값 -----------------------------------------------------------------
   const skillSelect = (mode) => `<label class="field">${mode} 스킬<select id="skill-${mode}" data-change="skill" data-mode="${mode}" class="w-m">${d.skills.map((s) => `<option${st.skills[mode] === s.name ? ' selected' : ''}>${esc(s.name)}</option>`).join('')}</select></label>`;
   put('set-skills', `<div class="page" style="padding-bottom:0"><section class="panel" aria-label="스킬과 생성 기본값">
-    <header><h2>스킬과 생성 기본값</h2><span class="muted small">스킬 원본은 팀 폴더(${esc(st.team_dir || '')}\\skills)에 있고, 이 PC에는 사본을 받아 씁니다. 원본을 고치면 다음 초안부터 반영되고, 사본을 고치면 다시 받을 때 덮어써집니다.</span></header>
+    <header><h2>스킬과 생성 기본값</h2><span class="muted small">스킬 원본은 팀 폴더(${esc(st.team_dir || '')}\\skills)에 있고, 이 PC에는 사본을 받아 씁니다. 앱을 켤 때 바뀐 파일만 받아 오므로, 원본을 고치면 앱을 다시 켜야 반영됩니다. 사본을 고치면 다음에 켤 때 원본으로 되돌아갑니다.</span></header>
     <div class="row" style="align-items:flex-end">${skillSelect('i2v')}${skillSelect('v2v')}
       <label class="field">기본 해상도<select id="def-res" data-change="setting" data-key="default_resolution" class="w-s">${['480p', '720p', '1080p'].map((r) => `<option${st.default_resolution === r ? ' selected' : ''}>${r}</option>`).join('')}</select></label>
       <label class="field">하루 크레딧 한도 (0 = 없음)<input type="number" id="def-limit" min="0" step="100" data-change="setting" data-key="daily_credit_limit" data-number="1" value="${esc(st.daily_credit_limit)}" class="w-m"></label></div>

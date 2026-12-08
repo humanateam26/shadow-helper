@@ -301,13 +301,21 @@ def test_skills_come_from_the_team_folder_and_follow_its_changes(tmp_path, monke
     assert team.sync_skills() == "team"
     local = paths.skills_dir() / "seedance25-i2v"
     assert local.parent == team.skills_cache() and (local / "references" / "old.md").is_file()
+    assert sorted(team.last_sync["updated"]) == ["seedance25-i2v/SKILL.md", "seedance25-i2v/references/old.md"], "처음에는 전부 받는다"
 
-    (source / "seedance25-i2v" / "SKILL.md").write_text("description: 팀 스킬 v2 (고침)\n", encoding="utf-8")
+    stamp = (local / "SKILL.md").stat().st_mtime_ns
+    assert team.sync_skills() == "team" and team.last_sync["updated"] == [] and team.last_sync["removed"] == []
+    assert (local / "SKILL.md").stat().st_mtime_ns == stamp, "바뀐 게 없으면 사본을 다시 쓰지 않는다"
+
+    # 크기가 같아도 내용이 바뀌면 받는다(해시 비교). 사본을 손으로 고친 것도 팀 원본으로 되돌린다.
+    (source / "seedance25-i2v" / "SKILL.md").write_text("description: 팀 스킬 v2\n", encoding="utf-8")
     (source / "seedance25-i2v" / "references" / "old.md").unlink()
-    assert team.sync_skills() == "team", "30초 안이어도 결과만 돌려주고 다시 훑지 않는다"
-    assert "v1" in (local / "SKILL.md").read_text(encoding="utf-8")
-    assert team.sync_skills(max_age_s=0) == "team"
+    (source / "seedance25-i2v" / "new.md").write_text("new", encoding="utf-8")
+    assert team.sync_skills() == "team"
+    assert sorted(team.last_sync["updated"]) == ["seedance25-i2v/SKILL.md", "seedance25-i2v/new.md"]
+    assert team.last_sync["removed"] == ["seedance25-i2v/references/old.md"]
     assert "v2" in (local / "SKILL.md").read_text(encoding="utf-8") and not (local / "references").exists(), "팀 폴더에서 지운 것은 사본에서도 지운다"
+    assert not list(team.skills_cache().rglob("*.partial"))
 
     monkeypatch.setenv("SHADOW_HELPER_TEAM_DIR", str(tmp_path / "unplugged"))
-    assert team.sync_skills(max_age_s=0) == "cache" and (local / "SKILL.md").is_file(), "팀 폴더가 끊기면 마지막 사본을 쓴다"
+    assert team.sync_skills() == "cache" and (local / "SKILL.md").is_file(), "팀 폴더가 끊기면 마지막 사본을 쓴다"

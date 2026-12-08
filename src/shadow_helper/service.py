@@ -64,7 +64,7 @@ class Service:
         )
         self._cli_runner = cli_runner or clis.run
         self._poll = poll_interval_s
-        team.sync_skills()  # 팀 폴더의 스킬을 이 PC 사본에 맞춘다(못 읽으면 마지막 사본)
+        team.sync_skills()  # 켤 때 한 번, 바뀐 스킬만 팀 폴더에서 받는다(못 읽으면 마지막 사본)
         self._activities: dict[str, dict[str, Any]] = {}
         self._tasks: set[asyncio.Task] = set()
         self._cli_cache: tuple[float, list[dict]] | None = None
@@ -2205,16 +2205,14 @@ class Service:
         return result
 
     def _skill_dir(self, skill: str) -> Path:
-        """초안을 쓰기 직전에 팀 폴더의 스킬을 맞춰 오고, 그 스킬 폴더를 준다."""
-        synced = team.sync_skills()
+        """스킬 폴더(켤 때 팀 폴더에서 맞춰 둔 사본)."""
         skill_dir = paths.skills_dir() / skill
         if not (skill_dir / "SKILL.md").is_file():
-            hint = "" if synced == "team" else f" 팀 폴더({team.team_dir()})에 연결돼 있는지 확인해 주세요."
+            hint = "" if team.last_sync["result"] in ("team", "override") else f" 팀 폴더({team.team_dir()})에 연결한 뒤 앱을 다시 켜 주세요."
             raise ServiceError(f"스킬을 찾을 수 없습니다: skills/{skill}.{hint}", 409)
         return skill_dir
 
     def skills(self) -> list[dict[str, Any]]:
-        team.sync_skills()
         root = paths.skills_dir()
         found = []
         if root.is_dir():
