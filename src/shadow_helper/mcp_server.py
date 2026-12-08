@@ -37,7 +37,8 @@ INSTRUCTIONS = """SHADOW Helper: Seedance 2.5 2D 애니메이션 작업(자료 �
 프롬프트 초안은 두 가지 중 하나로 만든다. (1) get_brief로 스킬 파일 경로와 요청문을 받아 직접 스킬을 읽고 쓴 뒤 save_draft, (2) draft_with_cli로 작업자 PC의 CLI에 맡긴다.
 수정 요청도 같다: 고친 프롬프트를 save_draft(instruction=요청 내용)로 저장하면 새 버전이 되고 앱에서 바뀐 부분이 보인다.
 generate는 조직 크레딧을 쓴다. estimate의 total을 사용자에게 보여 주고 명확한 동의를 받은 뒤에만 호출한다.
-Morphic 프로젝트는 작업자 본인 것만 쓴다. 프로젝트를 바꾸는 요청은 앱에서 작업자가 확정해야 반영된다."""
+Morphic 프로젝트는 작업자 본인 것만 쓴다. 프로젝트를 바꾸는 요청은 앱에서 작업자가 확정해야 반영된다.
+Morphic에 로그인돼 있지 않으면 morphic_login: 작업자 브라우저에 로그인 화면을 띄운다. 로그인·승인은 작업자가 한다."""
 
 logging.getLogger("httpx").setLevel(logging.WARNING)
 mcp = FastMCP("shadow-helper", instructions=INSTRUCTIONS, log_level="WARNING")
@@ -565,8 +566,41 @@ async def settings(changes: dict | None = None) -> str:
 
 @mcp.tool(structured_output=False)
 async def morphic_projects(query: str = "") -> str:
-    """Morphic 프로젝트를 이름으로 찾는다. 조직 전체가 나오므로 작업자 본인 것만 고르게 한다. 로그인이 안 돼 있으면 open_app으로 환경설정을 열어 로그인하게 한다."""
+    """Morphic 프로젝트를 이름으로 찾는다. 조직 전체가 나오므로 작업자 본인 것만 고르게 한다. 로그인이 안 돼 있으면 morphic_login."""
     return _out(await _call("GET", "/api/morphic/projects", params={"query": query}))
+
+
+LOGIN_POLL_S = 2.0
+
+
+def _login_result(state: dict[str, Any], started: bool) -> dict[str, Any]:
+    if state.get("logged_in"):
+        return {"logged_in": True, "message": "Morphic 로그인됨" + ("" if started else " (이미 돼 있었음)")}
+    if state.get("login_in_progress"):
+        return {
+            "logged_in": False,
+            "waiting": True,
+            "message": "작업자 브라우저에 Morphic 로그인 화면을 띄웠다. 작업자가 로그인·승인을 마치면 끝난다. 다시 부르면 이어서 기다린다.",
+            "login_url": state.get("login_url"),  # 창이 안 떴으면 이 주소를 작업자에게 준다
+        }
+    return {"logged_in": False, "waiting": False, "error": state.get("login_error") or "로그인이 끝나지 않았다. 작업자에게 확인하고 다시 부른다."}
+
+
+@mcp.tool(structured_output=False)
+async def morphic_login(seconds: int = WAIT_MAX_S) -> str:
+    """Morphic 로그인. 이미 돼 있으면 아무것도 하지 않는다. 아니면 작업자 브라우저에 Morphic 로그인·승인 화면을 띄우고 최대 seconds초(≤50) 기다린다.
+    로그인과 승인은 작업자가 직접 한다(계정 정보를 대신 넣지 않는다). waiting=true면 작업자에게 브라우저에서 마치라고 알리고 다시 불러 기다린다."""
+    state = await _call("GET", "/api/morphic/status")
+    if state.get("logged_in"):
+        return _out(_login_result(state, started=False))
+    if not state.get("login_in_progress"):  # 진행 중이면 새로 시작하지 않고 그 로그인을 기다린다
+        state = await _call("POST", "/api/morphic/login")
+    limit = max(0, min(int(seconds), WAIT_MAX_S))
+    started = time.monotonic()
+    while state.get("login_in_progress") and not state.get("logged_in") and time.monotonic() - started < limit:
+        await asyncio.sleep(LOGIN_POLL_S)
+        state = await _call("GET", "/api/morphic/status")
+    return _out(_login_result(state, started=True))
 
 
 @mcp.tool(structured_output=False)

@@ -88,6 +88,48 @@ async def test_wait_tool_does_not_ask_the_agent_for_its_context():
     assert set(tools["wait"].inputSchema["properties"]) == {"scene", "cut", "seconds"}
     assert "반복" in mcp_server.INSTRUCTIONS
 
+
+async def test_morphic_login_opens_the_login_once_and_waits_for_the_worker(monkeypatch):
+    """로그인돼 있으면 건드리지 않고(시작하면 저장된 토큰을 지운다), 진행 중이면 새로 시작하지 않고 기다린다."""
+    import json
+
+    calls: list[tuple[str, str]] = []
+    states = iter(
+        [
+            {"logged_in": False, "login_in_progress": False},  # 처음 상태
+            {"logged_in": False, "login_in_progress": True},  # POST /login의 응답
+            {"logged_in": False, "login_in_progress": True, "login_url": "https://morphic.test/auth"},
+            {"logged_in": True, "login_in_progress": False},
+        ]
+    )
+
+    async def fake_call(method, path, **_):
+        calls.append((method, path))
+        return next(states)
+
+    monkeypatch.setattr(mcp_server, "_call", fake_call)
+    monkeypatch.setattr(mcp_server, "LOGIN_POLL_S", 0)
+    result = json.loads(await mcp_server.morphic_login())
+    assert result["logged_in"] is True
+    assert calls == [("GET", "/api/morphic/status"), ("POST", "/api/morphic/login"), ("GET", "/api/morphic/status"), ("GET", "/api/morphic/status")]
+
+    calls.clear()
+    states = iter([{"logged_in": True}])
+    result = json.loads(await mcp_server.morphic_login())
+    assert result["logged_in"] is True and calls == [("GET", "/api/morphic/status")], "이미 로그인돼 있으면 다시 시작하지 않는다"
+
+    calls.clear()
+    states = iter([{"logged_in": False, "login_in_progress": True, "login_url": "https://morphic.test/auth"}])
+    result = json.loads(await mcp_server.morphic_login(seconds=0))
+    assert result["waiting"] is True and result["login_url"] == "https://morphic.test/auth"
+    assert ("POST", "/api/morphic/login") not in calls, "진행 중인 로그인은 새로 시작하지 않는다"
+
+    calls.clear()
+    states = iter([{"logged_in": False, "login_in_progress": False}, {"logged_in": False, "login_in_progress": False, "login_error": "access_denied"}])
+    result = json.loads(await mcp_server.morphic_login())
+    assert result == {"logged_in": False, "waiting": False, "error": "access_denied"}
+
+
 def test_windows_connection_reset_noise_is_quiet():
     """브라우저가 연결을 먼저 끊을 때 Windows asyncio가 남기는 ConnectionResetError(10054) 잡음만 넘기고, 다른 오류는 그대로 남긴다."""
     import asyncio
