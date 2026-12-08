@@ -17,7 +17,7 @@ from urllib.parse import quote
 
 import httpx
 
-from . import clis, d3d, media, mk, morphic, paths, pricing, prompts, scenario, structure
+from . import clis, d3d, media, mk, morphic, paths, ports, pricing, prompts, scenario, structure
 from .settings import EFFORTS, Settings
 from .store import RUNNING, Store, cut_label, cut_number, now_iso, summarize, take_credits
 
@@ -2171,6 +2171,8 @@ class Service:
         running = [a for a in self._activities.values() if a["status"] == "running"]
         today = datetime.now().astimezone().date().isoformat()
         return {
+            "app": ports.APP_MARK,  # MCP 어댑터와 run.bat이 이 포트의 주인이 SHADOW Helper인지 알아보는 표시
+            "port": self.port,
             "prep_running": sum(1 for a in running if a["kind"] == "prep"),
             "generating": sum(1 for a in running if a["kind"] == "generate"),
             "drafting": sum(1 for a in running if a["kind"] == "draft"),

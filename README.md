@@ -57,14 +57,15 @@ cd shadow-helper
 uv run shadow-helper
 ```
 
-`run.bat`을 더블클릭해도 됩니다. 브라우저에 `http://127.0.0.1:8765`가 열립니다.
+`run.bat`을 더블클릭해도 됩니다. 브라우저에 `http://127.0.0.1:8765`가 열립니다(8765를 다른 프로그램이 쓰고 있으면 8766~8769 중 빈 포트).
 
 `run.bat`은 앱이 이미 켜져 있으면 끄고 다시 켭니다(코드를 받은 뒤 새로 켤 때 그냥 다시 더블클릭하면 됩니다). 그때 `run.bat`으로 켰던 예전 창도 닫힙니다.
 
 - 켜져 있는 앱에서 프롬프트를 쓰는 중이면 먼저 물어봅니다. 끄면 그 초안은 처음부터 다시 만들어야 합니다.
 - Morphic 생성과 depth-your-3d 전처리는 앱이 꺼져도 계속되고, 다시 켜면 이어서 받습니다.
-- 8765 포트를 SHADOW Helper가 아닌 프로그램이 쓰고 있으면 끄지 않고 알려 줍니다. 에이전트용 MCP 어댑터(`shadow-helper-mcp`)는 건드리지 않습니다.
-- 다른 포트로 켤 때는 `run.bat --port 8766`처럼 줍니다. 끄는 일은 `scripts\stop-running-app.ps1`이 합니다.
+- **포트는 8765~8769 중 비어 있는 첫 번째**를 씁니다. 다른 프로그램이 쓰는 포트는 건드리지 않고 건너뜁니다. 켜진 앱은 포트를 설정 폴더의 `app.port`에 적어 두고, 에이전트용 MCP 어댑터는 그 파일과 이 범위를 보고 앱을 찾습니다. Morphic 로그인 문서에 다섯 포트가 모두 등록돼 있어서 어느 포트로 켜져도 로그인됩니다.
+- 앱이 이미 켜져 있는데 `uv run shadow-helper`로 또 켜면 둘째로 켜지 않고 켜진 화면만 엽니다(두 앱이 Morphic 생성 확인을 같이 하지 않게). 데모와 실제 앱은 따로 셉니다.
+- 포트를 정해서 켜려면 `run.bat --port 8766`처럼 줍니다. 8765~8769 밖의 포트에서는 Morphic 로그인이 되지 않습니다. 끄는 일은 `scripts\stop-running-app.ps1`이 하고, 에이전트용 MCP 어댑터(`shadow-helper-mcp`)는 건드리지 않습니다.
 
 서비스 없이 화면만 먼저 보고 싶으면 데모 모드로 실행합니다. 예시 씬과 가짜 서비스를 쓰고, 실제 설정·기록·크레딧은 건드리지 않습니다.
 
@@ -277,7 +278,7 @@ Morphic이 문서를 거절하는 경우(2026-11-24 확인):
 - GitHub의 raw 주소(`raw.githubusercontent.com`, `gist.githubusercontent.com`)는 `text/plain`으로 내주기 때문에 거절됩니다. GitHub에서는 Pages만 됩니다.
 - 문서 안의 `client_id`가 실제로 읽힌 주소와 다르면 거절됩니다.
 
-포트를 8765가 아닌 값으로 바꿔 쓰면 문서의 `redirect_uris`도 같이 바꿔야 합니다.
+문서의 `redirect_uris`에는 앱이 쓰는 포트 8765~8769가 모두 들어 있어야 합니다(`src/shadow_helper/ports.py`의 `RANGE`). 범위를 바꾸면 문서도 같이 바꿉니다(2026-12-08 다섯 포트로 넓힘).
 
 로그인은 한 번 하면 유지됩니다. Morphic의 접근 토큰은 1시간이면 끝나는데, 앱이 만료 시각을 함께 저장해 두고 끝나면 리프레시 토큰으로 갱신합니다. 갱신까지 실패할 때(리프레시 토큰도 끝났을 때)만 다시 로그인하라고 나옵니다. 로그인 정보는 이 PC의 Windows 자격 증명 관리자(`shadow-helper`)에 있어서 이 PC에서 켠 앱끼리 같이 씁니다.
 
@@ -330,6 +331,7 @@ uv run pytest
 | `src/shadow_helper/api.py` | 로컬 REST 서버 |
 | `src/shadow_helper/mcp_server.py` | 에이전트용 MCP 어댑터 (REST를 부르기만 함) |
 | `src/shadow_helper/structure.py` | 샷 구성과 테이크가 담은 샷 (채택·이어보기·내보내기의 기준) |
+| `src/shadow_helper/ports.py` | 앱 포트 고르기(8765~8769)와 켜진 앱 찾기 |
 | `src/shadow_helper/mk.py`, `d3d.py`, `morphic.py` | 세 서비스 연동 |
 | `src/shadow_helper/clis.py`, `prompts.py` | CLI 실행, 요청문 작성과 결과 해석 |
 | `src/shadow_helper/web/` | 화면 (빌드 없음) |
