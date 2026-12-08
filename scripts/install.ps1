@@ -11,7 +11,7 @@
 #      데스크톱 앱의 채팅 쪽 설정(claude_desktop_config.json)은 건드리지 않는다. 앱이 켜져 있는 동안 자기 설정을 그 파일에
 #      계속 써서 넣은 연결이 덮일 수 있고, 스토어판은 파일 위치도 다르다(2026-12-08 확인). 작업자는 Code 탭에서 쓴다.
 #   5. 바탕화면에 "SHADOW Helper" 바로가기
-#   6. 사내 서버·시나리오 드라이브 확인
+#   6. 팀 폴더(사내 공유 드라이브)와 사내 서버 확인
 # 로그인처럼 사람이 직접 해야 하는 일은 마지막에 [직접 할 일]로 모아 보여 준다.
 # 끝 코드: 0 = 모두 됨, 1 = 실패한 단계가 있음([실패] 줄 참고).
 #
@@ -219,23 +219,43 @@ if (-not $NoShortcut) {
     }
 }
 
-# 6. 사내 서버·시나리오 드라이브 확인 ----------------------------------------------
-Step '사내 서버' {
-    foreach ($service in @(@('master-keyframe', 'http://internal-server:5173'), @('depth-your-3d', 'http://internal-server:8003'))) {
-        try {
-            Invoke-WebRequest -Uri $service[1] -UseBasicParsing -TimeoutSec 5 | Out-Null
-            Say 'OK' "$($service[0]) 연결됨 ($($service[1]))"
-        }
-        catch {
-            Say '안내' "$($service[0]) 에 연결되지 않습니다 ($($service[1]))"
-            $todo.Add("$($service[0])($($service[1]))에 연결되지 않습니다. 사내망(회사 와이파이·VPN)에 붙어 있는지 확인하고, 서버 주소가 바뀌었으면 앱 환경설정의 '연결'에서 고쳐 주세요.")
-        }
+# 6. 팀 폴더·사내 서버 확인 --------------------------------------------------------
+# 사내 서버 주소와 프롬프트 스킬은 공개 레포가 아니라 사내 공유 드라이브의 팀 폴더에 있다(src/shadow_helper/team.py의 TEAM_DIR과 같아야 한다).
+$teamDir = 'H:\BRS\RND\agent\shadow-helper'
+$teamConfig = $null
+Step '팀 폴더' {
+    # Join-Path는 드라이브가 연결되지 않은 PC에서 오류를 내므로 문자열로 잇는다.
+    $file = [IO.Path]::Combine($teamDir, 'team.json')
+    if (-not (Test-Path -LiteralPath $file)) {
+        Say '안내' "팀 폴더가 보이지 않습니다 ($teamDir)"
+        $todo.Add("팀 폴더($teamDir)가 보이지 않습니다. 사내 공유 드라이브(H:)를 연결해 주세요. 연결하기 전에는 프롬프트 스킬과 사내 서버 주소를 받을 수 없어 프롬프트 초안과 자료 가져오기가 되지 않습니다.")
+        return
     }
+    $script:teamConfig = [IO.File]::ReadAllText($file) | ConvertFrom-Json
+    $skills = @(Get-ChildItem -LiteralPath ([IO.Path]::Combine($teamDir, 'skills')) -Directory -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
+    Say 'OK' "팀 폴더 ($teamDir, 스킬 $($skills.Count)개)"
 }
 
-$scenes = 'H:\BRS\RND\agent\scenes'
-if (Test-Path $scenes) { Say 'OK' "시나리오 폴더 ($scenes)" }
-else { $todo.Add("시나리오 폴더($scenes)가 보이지 않습니다. H: 드라이브를 연결하거나, 앱 환경설정의 '시나리오 폴더'를 이 PC의 경로로 바꾸거나 비워 두세요(없어도 동작).") }
+if ($teamConfig) {
+    Step '사내 서버' {
+        foreach ($service in @(@('master-keyframe', $teamConfig.mk_url), @('depth-your-3d', $teamConfig.d3d_url))) {
+            if (-not $service[1]) { continue }
+            try {
+                Invoke-WebRequest -Uri $service[1] -UseBasicParsing -TimeoutSec 5 | Out-Null
+                Say 'OK' "$($service[0]) 연결됨 ($($service[1]))"
+            }
+            catch {
+                Say '안내' "$($service[0]) 에 연결되지 않습니다 ($($service[1]))"
+                $todo.Add("$($service[0])($($service[1]))에 연결되지 않습니다. 사내망(회사 와이파이·VPN)에 붙어 있는지 확인하고, 서버 주소가 바뀌었으면 팀 폴더의 team.json을 고쳐 주세요.")
+            }
+        }
+    }
+    $scenes = [string]$teamConfig.scenario_dir
+    if ($scenes) {
+        if (Test-Path -LiteralPath $scenes) { Say 'OK' "시나리오 폴더 ($scenes)" }
+        else { $todo.Add("시나리오 폴더($scenes)가 보이지 않습니다. 앱 환경설정의 '시나리오 폴더'를 이 PC의 경로로 바꾸거나 비워 두세요(없어도 동작).") }
+    }
+}
 
 # 정리 ------------------------------------------------------------------------------
 $todo.Add('바탕화면의 "SHADOW Helper"를 더블클릭해 앱 열기 → 환경설정에서 "Morphic 로그인" → 내 Morphic 프로젝트 고르기.')

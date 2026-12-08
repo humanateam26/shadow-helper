@@ -7,7 +7,7 @@ Seedance 2.5로 2D 애니메이션 컷을 만드는 작업을 한곳에서 진�
 
 1. **자료** — master-keyframe에서 콘티, 앵커샷, 원본 영상, 캐릭터 시트를 가져옵니다.
 2. **전처리** — depth-your-3d로 앵커샷 업스케일·노이즈 제거, 프리비즈 영상의 블록아웃 변환을 돌립니다.
-3. **프롬프트** — 레포의 스킬(`skills/`)을 이 PC에 설치된 CLI(Claude Code, Codex, Gemini)로 실행해 초안을 만듭니다. 마음에 안 들면 수정 요청을 적어 새 버전을 만듭니다.
+3. **프롬프트** — 팀 폴더의 스킬을 이 PC에 설치된 CLI(Claude Code, Codex, Gemini)로 실행해 초안을 만듭니다. 마음에 안 들면 수정 요청을 적어 새 버전을 만듭니다.
 4. **생성** — 예상 크레딧을 확인한 뒤 Morphic의 본인 프로젝트에 올려 생성합니다.
 5. **채택** — 테이크를 비교해 채택하고 메모를 남깁니다.
 6. **이어보기와 내보내기** — 씬의 채택본을 컷 순서대로 이어 보고, 편집 프로그램에 넘길 폴더로 모읍니다.
@@ -31,8 +31,8 @@ Seedance 2.5로 2D 애니메이션 컷을 만드는 작업을 한곳에서 진�
 2. 폴더를 고르라고 하면 내 사용자 폴더(`C:\Users\내이름`)를 고릅니다.
 3. 이렇게 보냅니다. Codex(ChatGPT)도 쓰면 "Codex도 같이"라고 덧붙입니다.
    > https://github.com/cmgeugene/shadow-helper 설치해 줘
-4. GitHub 로그인 창이 뜨면 이 레포를 볼 수 있는 GitHub 계정(팀 공용 계정 또는 초대받은 본인 계정)으로 로그인합니다. Claude가 명령 실행을 허락해 달라고 하면 허용합니다.
-5. 끝나면 Claude가 알려 주는 **직접 할 일**을 합니다. 보통 이 셋입니다.
+4. Claude가 명령 실행을 허락해 달라고 하면 허용합니다.
+5. 끝나면 Claude가 알려 주는 **직접 할 일**을 합니다. 보통 이 셋이고, 사내 공유 드라이브(H:)가 연결되어 있지 않으면 그것도 알려 줍니다(팀 폴더에서 서버 주소와 스킬을 받습니다).
    - Claude Code 로그인(브라우저에서 Claude 계정으로)
    - Claude 데스크톱 앱을 껐다 켜기
    - 바탕화면의 **SHADOW Helper**를 열어 환경설정에서 Morphic 로그인, 내 Morphic 프로젝트 고르기
@@ -81,18 +81,25 @@ uv run shadow-helper --demo
 | Morphic 프로젝트 (필수) | 업로드와 생성 결과가 들어갈 본인 프로젝트. 정하기 전에는 생성할 수 없습니다. 목록에서 고르거나 프로젝트 주소를 붙여 넣습니다. 이름이 아니라 ID로 저장합니다. |
 | 프롬프트 CLI | 설치된 CLI와 버전이 표시됩니다. CLI, 모델, effort를 고릅니다. "로그인까지 확인"으로 실제 응답을 시험할 수 있습니다. |
 | 스킬 | i2v·v2v에 쓸 스킬. 기본은 `seedance25-i2v`, `seedance25-v2v`. |
-| 연결 | 사내 서버에 떠 있는 master-keyframe과 depth-your-3d의 주소, 시나리오 폴더, 작업 폴더(기본 `문서\SHADOW-Helper`). 앞의 셋은 팀 값이 기본으로 들어 있습니다. 아래 "사내 서버 주소" 참고. |
+| 연결 | 사내 서버에 떠 있는 master-keyframe과 depth-your-3d의 주소, 시나리오 폴더, 작업 폴더(기본 `문서\SHADOW-Helper`). 앞의 셋은 팀 폴더의 값이 기본으로 들어 있습니다. 아래 "팀 폴더와 사내 서버 주소" 참고. |
 | 생성 기본값 | 기본 해상도, 하루 크레딧 한도(0이면 없음). |
 
-### 사내 서버 주소
+### 팀 폴더와 사내 서버 주소
 
-master-keyframe과 depth-your-3d는 작업자 PC가 아니라 사내 서버에서 돌아갑니다. 앱은 그 서버를 사내망으로 부르기만 하고, 작업자 PC에 두 서비스를 설치할 필요는 없습니다. 아래 주소가 기본으로 들어 있어서 처음 켠 PC도 따로 넣지 않아도 됩니다. 서버가 옮겨 가면 `src/shadow_helper/settings.py`의 `DEFAULTS`를 고칩니다(이미 저장한 PC는 환경설정에서 바꿉니다).
+사내 서버 주소와 프롬프트 스킬은 이 레포에 두지 않고, 사내 공유 드라이브의 **팀 폴더**에 둡니다.
 
-| 서비스 | 기본 주소 | 비고 |
-|---|---|---|
-| master-keyframe | `http://internal-server:5173` | 화면 주소. 이 포트가 `/api` 요청을 백엔드로 넘겨줍니다. |
-| depth-your-3d | `http://internal-server:8003` | 화면과 API가 같은 포트입니다. |
-| 시나리오 폴더 | `H:\BRS\RND\agent\scenes` | 씬별 시나리오 .txt. H: 드라이브가 없는 PC에서는 비워 두거나 그 PC의 경로로 바꿉니다. |
+```
+H:\BRS\RND\agent\shadow-helper
+  team.json   환경설정 기본값: master-keyframe 주소, depth-your-3d 주소, 시나리오 폴더
+  skills\     프롬프트 스킬 (seedance25-i2v, seedance25-v2v 등)
+```
+
+- 위치는 `src/shadow_helper/team.py`의 `TEAM_DIR`과 `scripts/install.ps1`의 `$teamDir`입니다. 옮기면 둘을 같이 바꿉니다.
+- 앱은 켤 때 `team.json`을 읽어 환경설정의 기본값으로 씁니다. 작업자가 환경설정에서 저장한 값이 있으면 그것이 먼저입니다. 서버가 옮겨 가면 `team.json`만 고칩니다. 저장한 값이 없는 PC는 다음에 켤 때 바뀝니다.
+- 스킬은 앱이 켜질 때와 초안을 쓸 때 이 PC의 설정 폴더(`%APPDATA%\shadow-helper\skills`)로 맞춰 복사해 씁니다. 팀 폴더에서 지운 스킬은 사본에서도 지웁니다. 스킬을 고칠 때는 팀 폴더의 원본을 고칩니다.
+- 둘 다 마지막으로 읽은 것을 이 PC에 남겨 두므로, 드라이브가 잠깐 끊겨도 그대로 씁니다. 팀 폴더를 한 번도 읽지 못한 PC는 주소가 비어 있고 스킬이 없어 초안을 쓸 수 없습니다.
+
+master-keyframe과 depth-your-3d는 작업자 PC가 아니라 사내 서버에서 돌아갑니다. 앱은 그 서버를 사내망으로 부르기만 하고, 작업자 PC에 두 서비스를 설치할 필요는 없습니다.
 
 - 캐릭터 시트는 NAS에 있지만 master-keyframe 서버가 읽어서 내려주므로, 작업자 PC가 NAS에 직접 붙을 필요는 없습니다.
 - depth-your-3d에는 파일을 올리고 결과를 내려받습니다. 서버가 결과를 24시간 뒤 지우므로 끝난 결과는 바로 작업 폴더로 받아 둡니다.
@@ -203,7 +210,7 @@ Claude 데스크톱 앱의 채팅에서도 쓰려면, 앱의 설정 → 개발�
 시나리오를 찾는 순서:
 
 1. **씬 보드의 "시나리오"에서 씬별로 넣은 것** — 붙여 넣거나 .txt 파일을 열어 넣습니다. `<작업 폴더>\records\<씬>\scenario.txt`에 저장됩니다. "직접 넣은 것 지우기"를 누르면 2번으로 돌아갑니다.
-2. **환경설정의 "시나리오 폴더"** — master-keyframe의 `assets\scenarios\scenes`와 같은 형식의 폴더입니다(씬마다 `S002_공연장_외곽_N.txt`, 끼운 씬은 `S083-1_….txt`, 또는 `S02\scenario.txt`). 이 PC에는 `master-keyframe 레포의 assets\scenarios\scenes`에 사본이 있습니다(98개 씬 중 97개. S83A는 파일이 없고, S48은 번호 있는 컷이 없는 몽타주라 씬 전체로만 씁니다). 이 파일은 master-keyframe 서버 PC에만 있고 git에도 없으므로, 다른 작업자는 사본을 받아 두거나 1번으로 넣습니다.
+2. **환경설정의 "시나리오 폴더"** — master-keyframe의 `assets\scenarios\scenes`와 같은 형식의 폴더입니다(씬마다 `S002_공연장_외곽_N.txt`, 끼운 씬은 `S083-1_….txt`, 또는 `S02\scenario.txt`). 이 파일은 master-keyframe 서버 PC에만 있고 git에도 없으므로, 팀 폴더의 `team.json`이 공유 드라이브의 사본을 가리킵니다. 공유 드라이브가 없는 PC는 사본을 받아 두거나 1번으로 넣습니다. 번호 있는 컷이 없는 씬(몽타주 등)은 씬 전체로만 씁니다.
 
 컷마다 `[CUT #2] 경기장 외곽 도로 :` 같은 표시로 나눕니다. 시나리오에 없는 컷(작업 중에 만든 컷 등)은 가장 가까운 앞 컷의 부분을 씁니다(master-keyframe과 같은 방향. 다만 master-keyframe API가 컷의 콘티 번호를 주지 않아 화면 순서 번호로 맞춥니다). 컷 화면의 "컷 자료"에 이번 생성이 담는 컷의 원문이 나옵니다. 대화로 쓸 때는 `scene_scenario`.
 
@@ -334,4 +341,5 @@ uv run pytest
 | `src/shadow_helper/clis.py`, `prompts.py` | CLI 실행, 요청문 작성과 결과 해석 |
 | `src/shadow_helper/web/` | 화면 (빌드 없음) |
 | `src/shadow_helper/fakes.py` | 데모·테스트용 가짜 서비스 |
-| `skills/` | 프롬프트 스킬 |
+| `src/shadow_helper/team.py` | 팀 폴더 읽기 (사내 서버 주소, 프롬프트 스킬) |
+| `src/shadow_helper/demo_skills/` | 데모·테스트용 자리표시 스킬 |

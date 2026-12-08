@@ -11,7 +11,6 @@
    git clone <사용자가 준 주소> "$env:USERPROFILE\shadow-helper"
    ```
    - git이 없으면 먼저 `winget install --id Git.Git -e --silent --accept-source-agreements --accept-package-agreements`를 실행하고, 새 PATH를 읽은 뒤 다시 한다.
-   - 레포는 비공개라 GitHub 로그인 창이 뜰 수 있다. 사용자에게 이 레포를 볼 수 있는 GitHub 계정(팀 공용 계정 또는 초대받은 본인 계정)으로 로그인해 달라고 하고 기다린다. 로그인은 대신하지 않는다.
 2. 레포 폴더에서 설치 스크립트를 실행한다. 프로그램을 내려받느라 10분 넘게 걸릴 수 있으니 시간 제한을 넉넉히(최대) 둔다.
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1
@@ -22,7 +21,10 @@
 4. 마지막의 `[직접 할 일]`을 번호 그대로, 쉬운 말로 전한다. 로그인(Claude Code, Codex, Morphic)은 사용자가 직접 한다.
 
 설치 스크립트가 하는 일: Git·uv·ffmpeg 설치, CLI 설치, `uv sync`, Claude Code·Codex에 `shadow-helper` MCP를 사용자 범위로 연결,
-바탕화면 바로가기, 사내 서버와 시나리오 드라이브 확인. 데스크톱 앱의 채팅 쪽 설정(claude_desktop_config.json)은 건드리지 않는다.
+바탕화면 바로가기, 팀 폴더와 사내 서버 확인. 데스크톱 앱의 채팅 쪽 설정(claude_desktop_config.json)은 건드리지 않는다.
+
+사내 서버 주소와 프롬프트 스킬은 레포에 없고 사내 공유 드라이브의 팀 폴더(`H:\BRS\RND\agent\shadow-helper`)에 있다(README "팀 폴더와 사내 서버 주소").
+팀 폴더가 보이지 않는다는 `[직접 할 일]`이 나오면, 사내 공유 드라이브(H:)를 연결한 뒤 앱을 다시 켜면 된다고 전한다. 레포에 서버 주소나 스킬을 써 넣지 않는다.
 
 ## "업데이트해 줘"
 

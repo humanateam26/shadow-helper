@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import paths
+from . import paths, team
 
 CLIS = ("claude", "codex", "gemini")
 
@@ -36,13 +36,13 @@ DEFAULTS: dict[str, Any] = {
     "morphic_project_name": "",
     "morphic_client_id_url": "",  # 비어 있으면 MORPHIC_CLIENT_ID_URL_DEFAULT
     "pending_project": None,  # 에이전트가 요청한 프로젝트 변경. 앱에서 확정해야 반영된다.
-    # 사내 서버(internal-server)의 두 서비스와 공유 드라이브의 시나리오 폴더. 처음 켠 PC도 바로 쓰게 팀 값을 기본으로 둔다.
-    # 이미 저장한 값이 있으면 그것을 쓴다(지운 값도 저장한 값이다). (README "사내 서버 주소")
-    "mk_url": "http://internal-server:5173",
-    "d3d_url": "http://internal-server:8003",
+    # 사내 서버의 두 서비스와 공유 드라이브의 시나리오 폴더. 공개 레포에는 값을 두지 않고 팀 폴더의 team.json이 기본값을 준다
+    # (team.py). 이미 저장한 값이 있으면 그것을 쓴다(지운 값도 저장한 값이다). (README "사내 서버 주소")
+    "mk_url": "",
+    "d3d_url": "",
     "work_dir": "",
     # 씬별 시나리오 텍스트가 있는 폴더(master-keyframe의 assets/scenarios/scenes와 같은 형식). 씬에 직접 넣은 시나리오가 우선한다.
-    "scenario_dir": r"H:\BRS\RND\agent\scenes",
+    "scenario_dir": "",
     "default_resolution": "720p",
     "daily_credit_limit": 0,  # 0이면 한도 없음
     # 드래프트 1080p 완성의 초당 크레딧. 실제로 한 번 완성하면 청구액에서 배운다(0이면 아직 모름).
@@ -62,10 +62,12 @@ class Settings:
     def __init__(self, file: Path | None = None):
         self._file = file or paths.settings_file()
         self._lock = threading.Lock()
+        self._team = team.settings()
         self._data = self._load()
 
     def _load(self) -> dict[str, Any]:
         data = deepcopy(DEFAULTS)
+        data.update(self._team)
         if self._file.exists():
             try:
                 stored = json.loads(self._file.read_text(encoding="utf-8"))
@@ -83,7 +85,9 @@ class Settings:
     def _save(self) -> None:
         self._file.parent.mkdir(parents=True, exist_ok=True)
         tmp = self._file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self._data, ensure_ascii=False, indent=2), encoding="utf-8")
+        # 팀 기본값과 같은 값은 저장하지 않는다. 저장해 두면 팀 폴더에서 서버 주소를 바꿔도 이 PC에는 반영되지 않는다.
+        data = {k: v for k, v in self._data.items() if not (k in self._team and v == self._team[k])}
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(self._file)
 
     # 읽기 -----------------------------------------------------------------
@@ -91,6 +95,8 @@ class Settings:
         with self._lock:
             data = deepcopy(self._data)
         data["work_dir"] = str(self.work_dir())
+        data["team_dir"] = str(team.team_dir())
+        data["team_defaults"] = deepcopy(self._team)
         data["efforts_allowed"] = EFFORTS
         data["project_set"] = bool(data["morphic_project_id"])
         data["morphic_client_id_url_default"] = MORPHIC_CLIENT_ID_URL_DEFAULT

@@ -252,13 +252,62 @@ def test_morphic_login_works_without_entering_a_client_url(tmp_path):
     assert settings.morphic_client_id_url() == MORPHIC_CLIENT_ID_URL_DEFAULT
 
 
-def test_a_new_pc_starts_with_the_team_servers_and_scenario_folder(tmp_path):
-    """처음 켠 PC도 사내 서버 주소와 시나리오 폴더를 따로 넣지 않고 쓴다. 이미 저장한 값은 그대로 둔다."""
+def make_team(root: Path, **values: str) -> Path:
+    import json
+
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "team.json").write_text(json.dumps({"_설명": "팀 설정", **values}, ensure_ascii=False), encoding="utf-8")
+    return root
+
+
+def test_a_new_pc_takes_server_addresses_from_the_team_folder(tmp_path, monkeypatch):
+    """공개 레포에는 사내 서버 주소가 없다. 처음 켠 PC는 팀 폴더의 team.json을 기본값으로 쓰고, 저장한 값이 있으면 그것을 쓴다."""
+    monkeypatch.setenv("SHADOW_HELPER_TEAM_DIR", str(make_team(tmp_path / "team", mk_url="http://mk.team:5173", d3d_url="http://d3d.team:8003", scenario_dir=r"X:\scenes")))
     fresh = Settings(tmp_path / "new.json")
-    assert fresh.get("mk_url") == "http://internal-server:5173"
-    assert fresh.get("d3d_url") == "http://internal-server:8003"
-    assert fresh.get("scenario_dir") == r"H:\BRS\RND\agent\scenes"
+    assert (fresh.get("mk_url"), fresh.get("d3d_url"), fresh.get("scenario_dir")) == ("http://mk.team:5173", "http://d3d.team:8003", r"X:\scenes")
     (tmp_path / "old.json").write_text('{"mk_url": "http://other:5173", "scenario_dir": ""}', encoding="utf-8")
     old = Settings(tmp_path / "old.json")
-    assert old.get("mk_url") == "http://other:5173" and old.get("scenario_dir") == ""
-    assert old.get("d3d_url") == "http://internal-server:8003", "저장하지 않은 항목만 기본값을 받는다"
+    assert old.get("mk_url") == "http://other:5173" and old.get("scenario_dir") == "", "저장한 값(지운 값 포함)이 우선"
+    assert old.get("d3d_url") == "http://d3d.team:8003", "저장하지 않은 항목만 팀 값을 받는다"
+
+
+def test_team_values_are_not_saved_so_a_server_move_reaches_every_pc(tmp_path, monkeypatch):
+    team_root = make_team(tmp_path / "team", mk_url="http://mk.team:5173", d3d_url="http://d3d.team:8003")
+    monkeypatch.setenv("SHADOW_HELPER_TEAM_DIR", str(team_root))
+    settings = Settings(tmp_path / "s.json")
+    settings.update({"cli": "codex"})
+    assert "mk_url" not in (tmp_path / "s.json").read_text(encoding="utf-8"), "팀 값은 이 PC 설정에 굳히지 않는다"
+    make_team(team_root, mk_url="http://mk.moved:5173", d3d_url="http://d3d.team:8003")
+    assert Settings(tmp_path / "s.json").get("mk_url") == "http://mk.moved:5173"
+
+
+def test_team_values_survive_a_day_without_the_team_drive(tmp_path, monkeypatch):
+    monkeypatch.setenv("SHADOW_HELPER_TEAM_DIR", str(make_team(tmp_path / "team", mk_url="http://mk.team:5173")))
+    Settings(tmp_path / "s.json")  # 한 번 읽으면 사본이 남는다
+    monkeypatch.setenv("SHADOW_HELPER_TEAM_DIR", str(tmp_path / "unplugged"))
+    assert Settings(tmp_path / "s.json").get("mk_url") == "http://mk.team:5173"
+
+
+def test_skills_come_from_the_team_folder_and_follow_its_changes(tmp_path, monkeypatch):
+    from shadow_helper import paths, team
+
+    monkeypatch.delenv("SHADOW_HELPER_SKILLS")
+    source = tmp_path / "team" / "skills"
+    (source / "seedance25-i2v" / "references").mkdir(parents=True)
+    (source / "seedance25-i2v" / "SKILL.md").write_text("description: 팀 스킬 v1\n", encoding="utf-8")
+    (source / "seedance25-i2v" / "references" / "old.md").write_text("old", encoding="utf-8")
+    monkeypatch.setenv("SHADOW_HELPER_TEAM_DIR", str(tmp_path / "team"))
+
+    assert team.sync_skills() == "team"
+    local = paths.skills_dir() / "seedance25-i2v"
+    assert local.parent == team.skills_cache() and (local / "references" / "old.md").is_file()
+
+    (source / "seedance25-i2v" / "SKILL.md").write_text("description: 팀 스킬 v2 (고침)\n", encoding="utf-8")
+    (source / "seedance25-i2v" / "references" / "old.md").unlink()
+    assert team.sync_skills() == "team", "30초 안이어도 결과만 돌려주고 다시 훑지 않는다"
+    assert "v1" in (local / "SKILL.md").read_text(encoding="utf-8")
+    assert team.sync_skills(max_age_s=0) == "team"
+    assert "v2" in (local / "SKILL.md").read_text(encoding="utf-8") and not (local / "references").exists(), "팀 폴더에서 지운 것은 사본에서도 지운다"
+
+    monkeypatch.setenv("SHADOW_HELPER_TEAM_DIR", str(tmp_path / "unplugged"))
+    assert team.sync_skills(max_age_s=0) == "cache" and (local / "SKILL.md").is_file(), "팀 폴더가 끊기면 마지막 사본을 쓴다"

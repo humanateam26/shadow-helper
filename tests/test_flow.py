@@ -118,8 +118,8 @@ async def test_generate_requires_project_confirmed_credits_then_records_the_take
     assert sorted(a["name"] for a in service.morphic.uploads) == [
         "S17_C03_anchor_upscaled_A",
         "S17_C03_blockout_A",
-        "S17_C03_sheet_MINA",
         "S17_C03_sheet_JIHO",
+        "S17_C03_sheet_MINA",
     ]
     request = next(iter(service.morphic.generations.values()))["request"]
     assert len(request["image_asset_ids"]) == 3 and len(request["video_asset_ids"]) == 1

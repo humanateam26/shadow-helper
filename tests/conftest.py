@@ -2,9 +2,18 @@ from __future__ import annotations
 
 import pytest
 
-from shadow_helper import clis, fakes
+from shadow_helper import clis, fakes, paths, team
 from shadow_helper.service import Service
 from shadow_helper.settings import Settings
+
+
+@pytest.fixture(autouse=True)
+def no_team_folder(tmp_path, monkeypatch):
+    """테스트는 실제 팀 폴더(사내 서버 주소, 스킬)와 이 PC의 설정 폴더를 건드리지 않는다. 스킬은 데모용을 쓴다."""
+    monkeypatch.setenv("SHADOW_HELPER_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("SHADOW_HELPER_TEAM_DIR", str(tmp_path / "no-team"))
+    monkeypatch.setenv("SHADOW_HELPER_SKILLS", str(paths.demo_skills_dir()))
+    team._last_sync.update(at=0.0, result=None)
 
 
 def fast_cli(cli: str, prompt: str, **_):

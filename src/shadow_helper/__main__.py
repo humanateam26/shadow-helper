@@ -23,6 +23,8 @@ def build_service(port: int, demo: bool):
 
     home = paths.home_dir() / "demo"
     os.environ["SHADOW_HELPER_HOME"] = str(home)
+    os.environ["SHADOW_HELPER_SKILLS"] = str(paths.demo_skills_dir())  # 팀 폴더의 실제 스킬 대신 데모용
+    os.environ["SHADOW_HELPER_TEAM_DIR"] = str(home / "no-team")  # 팀 기본값(사내 서버 주소)을 읽지 않는다
     settings = Settings(home / "settings.json")
     settings.update(
         {

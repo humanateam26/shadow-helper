@@ -32,8 +32,22 @@ def default_work_dir() -> Path:
 
 
 def skills_dir() -> Path:
+    """프롬프트 스킬 폴더. 팀 폴더(team.py)에서 받아 둔 이 PC의 사본을 쓴다.
+
+    레포에는 스킬을 두지 않는다(공개 레포). 직접 받아 둔 skills/가 레포에 있고 사본이 아직 없으면 그것을 쓴다.
+    데모와 테스트는 SHADOW_HELPER_SKILLS로 데모용 스킬(demo_skills)을 준다.
+    """
     override = os.environ.get("SHADOW_HELPER_SKILLS")
-    return Path(override) if override else REPO_ROOT / "skills"
+    if override:
+        return Path(override)
+    cache = home_dir() / "skills"
+    if cache.is_dir() or not (REPO_ROOT / "skills").is_dir():
+        return cache
+    return REPO_ROOT / "skills"
+
+
+def demo_skills_dir() -> Path:
+    return Path(__file__).resolve().parent / "demo_skills"
 
 
 def web_dir() -> Path:

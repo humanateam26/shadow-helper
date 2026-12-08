@@ -1252,7 +1252,7 @@ function renderSettings() {
   // 스킬, 기본값 -----------------------------------------------------------------
   const skillSelect = (mode) => `<label class="field">${mode} 스킬<select id="skill-${mode}" data-change="skill" data-mode="${mode}" class="w-m">${d.skills.map((s) => `<option${st.skills[mode] === s.name ? ' selected' : ''}>${esc(s.name)}</option>`).join('')}</select></label>`;
   put('set-skills', `<div class="page" style="padding-bottom:0"><section class="panel" aria-label="스킬과 생성 기본값">
-    <header><h2>스킬과 생성 기본값</h2><span class="muted small">스킬 파일은 레포의 skills/ 폴더에 있습니다. 고치면 다음 실행부터 반영됩니다.</span></header>
+    <header><h2>스킬과 생성 기본값</h2><span class="muted small">스킬 원본은 팀 폴더(${esc(st.team_dir || '')}\\skills)에 있고, 이 PC에는 사본을 받아 씁니다. 원본을 고치면 다음 초안부터 반영되고, 사본을 고치면 다시 받을 때 덮어써집니다.</span></header>
     <div class="row" style="align-items:flex-end">${skillSelect('i2v')}${skillSelect('v2v')}
       <label class="field">기본 해상도<select id="def-res" data-change="setting" data-key="default_resolution" class="w-s">${['480p', '720p', '1080p'].map((r) => `<option${st.default_resolution === r ? ' selected' : ''}>${r}</option>`).join('')}</select></label>
       <label class="field">하루 크레딧 한도 (0 = 없음)<input type="number" id="def-limit" min="0" step="100" data-change="setting" data-key="daily_credit_limit" data-number="1" value="${esc(st.daily_credit_limit)}" class="w-m"></label></div>
@@ -1265,11 +1265,11 @@ function renderSettings() {
   const conn = d.connections;
   const line = (entry) => `<p class="row small"><span class="dot ${entry.ok ? 'ok' : 'bad'}"></span>${esc(entry.message)}</p>`;
   put('set-conn', `<div class="page"><section class="panel" aria-label="연결">
-    <header><h2>연결</h2><span class="muted small">사내망 서비스 주소와 작업 폴더</span><button class="btn sm grow" data-act="conn-refresh">연결 다시 확인</button></header>
+    <header><h2>연결</h2><span class="muted small">사내망 서비스 주소와 작업 폴더. 처음 값은 팀 폴더의 team.json에서 옵니다.</span><button class="btn sm grow" data-act="conn-refresh">연결 다시 확인</button></header>
     <div class="cols">
       <div class="field"><label for="mk-url">master-keyframe 주소</label><input type="url" id="mk-url" data-change="setting" data-key="mk_url" value="${esc(st.mk_url)}" placeholder="http://서버주소:5173">${line(conn.master_keyframe)}</div>
       <div class="field"><label for="d3d-url">depth-your-3d 주소</label><input type="url" id="d3d-url" data-change="setting" data-key="d3d_url" value="${esc(st.d3d_url)}" placeholder="http://서버주소:8003">${line(conn.depth_your_3d)}</div>
-      <div class="field"><label for="scenario-dir">시나리오 폴더 (씬별 .txt, 선택)</label><input type="text" id="scenario-dir" data-change="setting" data-key="scenario_dir" value="${esc(st.scenario_dir || '')}" placeholder="예: H:\\BRS\\docs\\시나리오\\씬별">
+      <div class="field"><label for="scenario-dir">시나리오 폴더 (씬별 .txt, 선택)</label><input type="text" id="scenario-dir" data-change="setting" data-key="scenario_dir" value="${esc(st.scenario_dir || '')}" placeholder="예: D:\\시나리오\\씬별">
         <p class="small dim">master-keyframe의 assets\\scenarios\\scenes와 같은 형식(S002_공연장_외곽_N.txt). 씬 보드에서 씬별로 넣은 시나리오가 먼저입니다.</p></div>
       <div class="field"><label for="work-dir">작업 폴더 (기록과 영상이 쌓이는 곳)</label><input type="text" id="work-dir" data-change="setting" data-key="work_dir" value="${esc(st.work_dir)}" placeholder="${esc(conn.work_dir.path)}">${line({ ok: conn.work_dir.ok, message: `${conn.work_dir.path} · ${conn.work_dir.message}` })}</div>
     </div></section></div>`);

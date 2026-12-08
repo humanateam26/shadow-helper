@@ -56,7 +56,7 @@ def test_brief_gives_an_agent_what_the_cli_gets(client):
     brief = client.get("/api/cuts/S17/1/brief").json()
     assert brief["skill"] == "seedance25-i2v" and brief["skill_file"].endswith("SKILL.md")
     assert "@image3 = 앵커샷 A" in brief["request"]
-    assert len(brief["reference_files"]) >= 2
+    assert len(brief["reference_files"]) >= 1
 
 
 def test_agent_view_is_compact(client):

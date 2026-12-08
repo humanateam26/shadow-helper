@@ -17,7 +17,7 @@ from urllib.parse import quote
 
 import httpx
 
-from . import clis, d3d, media, mk, morphic, paths, pricing, prompts, scenario, structure
+from . import clis, d3d, media, mk, morphic, paths, pricing, prompts, scenario, structure, team
 from .settings import EFFORTS, Settings
 from .store import RUNNING, Store, cut_label, cut_number, now_iso, summarize, take_credits
 
@@ -64,6 +64,7 @@ class Service:
         )
         self._cli_runner = cli_runner or clis.run
         self._poll = poll_interval_s
+        team.sync_skills()  # 팀 폴더의 스킬을 이 PC 사본에 맞춘다(못 읽으면 마지막 사본)
         self._activities: dict[str, dict[str, Any]] = {}
         self._tasks: set[asyncio.Task] = set()
         self._cli_cache: tuple[float, list[dict]] | None = None
@@ -1273,9 +1274,7 @@ class Service:
         record = self.store.load(scene, cut)
         mode = prompts.infer_mode(record)
         skill = self.settings.get("skills").get(mode, "")
-        skill_dir = paths.skills_dir() / skill
-        if not (skill_dir / "SKILL.md").is_file():
-            raise ServiceError(f"스킬을 찾을 수 없습니다: skills/{skill}", 409)
+        skill_dir = self._skill_dir(skill)
         cli = self.settings.get("cli")
         if not clis.find(cli) and self._cli_runner is clis.run:
             raise ServiceError(f"{clis.NAMES[cli]}가 설치되어 있지 않습니다. 환경설정에서 다른 CLI를 고르거나 설치해 주세요.", 409)
@@ -1414,9 +1413,7 @@ class Service:
         record = self.store.load(scene, cut)
         mode = prompts.infer_mode(record)
         skill = self.settings.get("skills").get(mode, "")
-        skill_dir = paths.skills_dir() / skill
-        if not (skill_dir / "SKILL.md").is_file():
-            raise ServiceError(f"스킬을 찾을 수 없습니다: skills/{skill}", 409)
+        skill_dir = self._skill_dir(skill)
         base_prompt, base_v, _ = self._draft_base(record, base_version, None, instruction)
         seconds_fixed = bool(seconds)
         seconds = int(seconds or self._start_seconds(record, base_v, None))
@@ -2207,7 +2204,17 @@ class Service:
         self._cli_tests[cli] = result
         return result
 
+    def _skill_dir(self, skill: str) -> Path:
+        """초안을 쓰기 직전에 팀 폴더의 스킬을 맞춰 오고, 그 스킬 폴더를 준다."""
+        synced = team.sync_skills()
+        skill_dir = paths.skills_dir() / skill
+        if not (skill_dir / "SKILL.md").is_file():
+            hint = "" if synced == "team" else f" 팀 폴더({team.team_dir()})에 연결돼 있는지 확인해 주세요."
+            raise ServiceError(f"스킬을 찾을 수 없습니다: skills/{skill}.{hint}", 409)
+        return skill_dir
+
     def skills(self) -> list[dict[str, Any]]:
+        team.sync_skills()
         root = paths.skills_dir()
         found = []
         if root.is_dir():
