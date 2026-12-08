@@ -23,9 +23,27 @@ Seedance 2.5로 2D 애니메이션 컷을 만드는 작업을 한곳에서 진�
                      작업 폴더의 기록과 영상       ─ 이 PC의 CLI (프롬프트 작성)
 ```
 
-## 설치와 실행
+## 설치: Claude에게 맡기기
 
-필요한 것: Windows, [uv](https://docs.astral.sh/uv/), ffmpeg(영상 길이 확인용, 없어도 동작), 그리고 프롬프트를 만들 CLI 하나 이상.
+개발을 몰라도 됩니다. Claude 데스크톱 앱만 있으면 Claude가 필요한 프로그램(Git, uv, ffmpeg, Claude Code, 원하면 Codex)까지 설치합니다.
+
+1. Claude 데스크톱 앱을 켜고 **Code** 탭으로 갑니다. 채팅이 아니라 Code 탭이어야 Claude가 이 PC에 설치할 수 있습니다.
+2. 폴더를 고르라고 하면 내 사용자 폴더(`C:\Users\내이름`)를 고릅니다.
+3. 이렇게 보냅니다. Codex(ChatGPT)도 쓰면 "Codex도 같이"라고 덧붙입니다.
+   > https://github.com/cmgeugene/shadow-helper 설치해 줘
+4. GitHub 로그인 창이 뜨면 이 레포를 볼 수 있는 GitHub 계정(팀 공용 계정 또는 초대받은 본인 계정)으로 로그인합니다. Claude가 명령 실행을 허락해 달라고 하면 허용합니다.
+5. 끝나면 Claude가 알려 주는 **직접 할 일**을 합니다. 보통 이 셋입니다.
+   - Claude Code 로그인(브라우저에서 Claude 계정으로)
+   - Claude 데스크톱 앱을 껐다 켜기
+   - 바탕화면의 **SHADOW Helper**를 열어 환경설정에서 Morphic 로그인, 내 Morphic 프로젝트 고르기
+
+그다음부터는 Code 탭에서 "S17 컷 3 자료 가져와 줘"처럼 말하면 Claude가 앱에 일을 시킵니다. 코드를 새로 받을 때는 "SHADOW Helper 업데이트해 줘"라고 하면 됩니다.
+
+> **에이전트에게**: 설치·업데이트를 부탁받았으면 [AGENTS.md](AGENTS.md)를 따르세요. 요약: 클론 → `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1` → 출력의 `[직접 할 일]` 전달.
+
+## 직접 설치와 실행
+
+`scripts\install.ps1`이 아래를 다 해 주므로 보통은 위처럼 Claude에게 맡기면 됩니다. 손으로 할 때 필요한 것: Windows, [uv](https://docs.astral.sh/uv/), ffmpeg(영상 길이 확인용, 없어도 동작), 그리고 프롬프트를 만들 CLI 하나 이상.
 
 ```powershell
 git clone https://github.com/cmgeugene/shadow-helper.git
@@ -84,12 +102,14 @@ master-keyframe과 depth-your-3d는 작업자 PC가 아니라 사내 서버에�
 ## 에이전트와 대화로 쓰기
 
 앱과 같은 일을 하는 MCP 서버가 들어 있습니다. 앱이 꺼져 있으면 알아서 켭니다.
-아래에서 `D:\shadow-helper`는 이 레포를 받은 폴더로 바꿉니다.
+`scripts\install.ps1`이 Claude Code와 Codex에 연결해 둡니다(사용자 범위라 어느 폴더에서 세션을 열어도 씁니다). Claude 데스크톱 앱의 Code 탭은 Claude Code의 연결을 그대로 씁니다.
+
+손으로 연결할 때는 아래에서 `D:\shadow-helper`를 이 레포를 받은 폴더로 바꿉니다.
 
 Claude Code:
 
 ```powershell
-claude mcp add shadow-helper -- uv run --directory D:\shadow-helper shadow-helper-mcp
+claude mcp add --scope user shadow-helper -- uv run --directory D:\shadow-helper shadow-helper-mcp
 ```
 
 Codex:
@@ -98,7 +118,7 @@ Codex:
 codex mcp add shadow-helper -- uv run --directory D:\shadow-helper shadow-helper-mcp
 ```
 
-Claude 데스크톱 앱 등 설정 파일을 쓰는 곳:
+Claude 데스크톱 앱의 채팅에서도 쓰려면, 앱의 설정 → 개발자 → 설정 편집에서 아래를 넣고 앱을 다시 켭니다. 설치 스크립트는 이 파일을 건드리지 않습니다(앱이 켜져 있는 동안 자기 설정을 이 파일에 계속 쓰고, 스토어판은 파일 위치도 다릅니다).
 
 ```json
 {
