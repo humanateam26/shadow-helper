@@ -36,11 +36,13 @@ DEFAULTS: dict[str, Any] = {
     "morphic_project_name": "",
     "morphic_client_id_url": "",  # 비어 있으면 MORPHIC_CLIENT_ID_URL_DEFAULT
     "pending_project": None,  # 에이전트가 요청한 프로젝트 변경. 앱에서 확정해야 반영된다.
-    "mk_url": "",
-    "d3d_url": "",
+    # 사내 서버(internal-server)의 두 서비스와 공유 드라이브의 시나리오 폴더. 처음 켠 PC도 바로 쓰게 팀 값을 기본으로 둔다.
+    # 이미 저장한 값이 있으면 그것을 쓴다(지운 값도 저장한 값이다). (README "사내 서버 주소")
+    "mk_url": "http://internal-server:5173",
+    "d3d_url": "http://internal-server:8003",
     "work_dir": "",
     # 씬별 시나리오 텍스트가 있는 폴더(master-keyframe의 assets/scenarios/scenes와 같은 형식). 씬에 직접 넣은 시나리오가 우선한다.
-    "scenario_dir": "",
+    "scenario_dir": r"H:\BRS\RND\agent\scenes",
     "default_resolution": "720p",
     "daily_credit_limit": 0,  # 0이면 한도 없음
     # 드래프트 1080p 완성의 초당 크레딧. 실제로 한 번 완성하면 청구액에서 배운다(0이면 아직 모름).

@@ -29,6 +29,7 @@ def build_service(port: int, demo: bool):
             "mk_url": "http://master-keyframe.demo",
             "d3d_url": "http://depth-your-3d.demo",
             "work_dir": str(home / "work"),
+            "scenario_dir": "",  # 팀 공유 드라이브의 실제 시나리오를 읽지 않는다
         }
     )
     return Service(

@@ -250,3 +250,15 @@ def test_morphic_login_works_without_entering_a_client_url(tmp_path):
     assert settings.morphic_client_id_url() == "https://example.com/client.json"
     settings.update({"morphic_client_id_url": ""})
     assert settings.morphic_client_id_url() == MORPHIC_CLIENT_ID_URL_DEFAULT
+
+
+def test_a_new_pc_starts_with_the_team_servers_and_scenario_folder(tmp_path):
+    """처음 켠 PC도 사내 서버 주소와 시나리오 폴더를 따로 넣지 않고 쓴다. 이미 저장한 값은 그대로 둔다."""
+    fresh = Settings(tmp_path / "new.json")
+    assert fresh.get("mk_url") == "http://internal-server:5173"
+    assert fresh.get("d3d_url") == "http://internal-server:8003"
+    assert fresh.get("scenario_dir") == r"H:\BRS\RND\agent\scenes"
+    (tmp_path / "old.json").write_text('{"mk_url": "http://other:5173", "scenario_dir": ""}', encoding="utf-8")
+    old = Settings(tmp_path / "old.json")
+    assert old.get("mk_url") == "http://other:5173" and old.get("scenario_dir") == ""
+    assert old.get("d3d_url") == "http://internal-server:8003", "저장하지 않은 항목만 기본값을 받는다"

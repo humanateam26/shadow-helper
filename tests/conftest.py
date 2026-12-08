@@ -24,7 +24,7 @@ def make_service(tmp_path, monkeypatch):
 
     def build(**overrides) -> Service:
         settings = Settings(tmp_path / "home" / "settings.json")
-        settings.update({"mk_url": "http://mk.test", "d3d_url": "http://d3d.test", "work_dir": str(tmp_path / "work")})
+        settings.update({"mk_url": "http://mk.test", "d3d_url": "http://d3d.test", "work_dir": str(tmp_path / "work"), "scenario_dir": ""})
         options = dict(
             mk_transport=fakes.mk_transport(),
             d3d_transport=fakes.d3d_transport(steps=2),

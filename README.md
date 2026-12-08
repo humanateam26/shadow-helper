@@ -63,17 +63,18 @@ uv run shadow-helper --demo
 | Morphic 프로젝트 (필수) | 업로드와 생성 결과가 들어갈 본인 프로젝트. 정하기 전에는 생성할 수 없습니다. 목록에서 고르거나 프로젝트 주소를 붙여 넣습니다. 이름이 아니라 ID로 저장합니다. |
 | 프롬프트 CLI | 설치된 CLI와 버전이 표시됩니다. CLI, 모델, effort를 고릅니다. "로그인까지 확인"으로 실제 응답을 시험할 수 있습니다. |
 | 스킬 | i2v·v2v에 쓸 스킬. 기본은 `seedance25-i2v`, `seedance25-v2v`. |
-| 연결 | 사내 서버에 떠 있는 master-keyframe과 depth-your-3d의 주소, 작업 폴더(기본 `문서\SHADOW-Helper`). 아래 "사내 서버 주소" 참고. |
+| 연결 | 사내 서버에 떠 있는 master-keyframe과 depth-your-3d의 주소, 시나리오 폴더, 작업 폴더(기본 `문서\SHADOW-Helper`). 앞의 셋은 팀 값이 기본으로 들어 있습니다. 아래 "사내 서버 주소" 참고. |
 | 생성 기본값 | 기본 해상도, 하루 크레딧 한도(0이면 없음). |
 
 ### 사내 서버 주소
 
-master-keyframe과 depth-your-3d는 작업자 PC가 아니라 사내 서버에서 돌아갑니다. 앱은 그 서버를 사내망으로 부르기만 하고, 작업자 PC에 두 서비스를 설치할 필요는 없습니다. 브라우저로 두 서비스를 열 때 쓰는 주소를 그대로 넣습니다.
+master-keyframe과 depth-your-3d는 작업자 PC가 아니라 사내 서버에서 돌아갑니다. 앱은 그 서버를 사내망으로 부르기만 하고, 작업자 PC에 두 서비스를 설치할 필요는 없습니다. 아래 주소가 기본으로 들어 있어서 처음 켠 PC도 따로 넣지 않아도 됩니다. 서버가 옮겨 가면 `src/shadow_helper/settings.py`의 `DEFAULTS`를 고칩니다(이미 저장한 PC는 환경설정에서 바꿉니다).
 
-| 서비스 | 넣을 주소 | 비고 |
+| 서비스 | 기본 주소 | 비고 |
 |---|---|---|
-| master-keyframe | `http://<서버>:5173` | 화면 주소. 이 포트가 `/api` 요청을 백엔드로 넘겨줍니다. |
-| depth-your-3d | `http://<서버>:8003` | 화면과 API가 같은 포트입니다. |
+| master-keyframe | `http://internal-server:5173` | 화면 주소. 이 포트가 `/api` 요청을 백엔드로 넘겨줍니다. |
+| depth-your-3d | `http://internal-server:8003` | 화면과 API가 같은 포트입니다. |
+| 시나리오 폴더 | `H:\BRS\RND\agent\scenes` | 씬별 시나리오 .txt. H: 드라이브가 없는 PC에서는 비워 두거나 그 PC의 경로로 바꿉니다. |
 
 - 캐릭터 시트는 NAS에 있지만 master-keyframe 서버가 읽어서 내려주므로, 작업자 PC가 NAS에 직접 붙을 필요는 없습니다.
 - depth-your-3d에는 파일을 올리고 결과를 내려받습니다. 서버가 결과를 24시간 뒤 지우므로 끝난 결과는 바로 작업 폴더로 받아 둡니다.
