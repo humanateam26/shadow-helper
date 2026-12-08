@@ -65,12 +65,14 @@ def sync_order(data: dict[str, Any]) -> None:
             item["shot_order"] = position[item["shot"]]
 
 
-def covers_for(data: dict[str, Any], refs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """지금 레퍼런스 구성으로 생성하면 담기는 샷."""
-    used = {item.get("shot") for item in data["inputs"] if item["id"] in {r["input_id"] for r in refs}}
+def covers_for(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """지금 샷 구성으로 생성하면 담기는 샷: 이번 생성에 쓰기로 한 샷 전부.
+
+    앵커를 빼고 프롬프트 글로만 쓰는 샷도 영상에 담기므로 넣는다(2026-12-07 S51 C01: 앵커 없는 G·K가 빠져 이름이 틀렸다).
+    """
     covers = []
     for shot in data["shots"]:
-        if shot.get("use") is not False and shot["label"] in used:
+        if shot.get("use") is not False:
             cut, label = origin_of(data, shot)
             covers.append({"shot": shot["label"], "cut": cut, "label": label})
     return covers

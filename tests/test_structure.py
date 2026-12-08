@@ -58,6 +58,18 @@ async def test_shots_of_one_cut_can_be_made_and_picked_separately(service):
     assert [(f["name"], f["take"]) for f in exported["files"]] == [("S12_C01A.mp4", "T3"), ("S12_C01BC.mp4", "T2")]
 
 
+async def test_a_shot_written_only_in_text_still_counts_as_covered(service):
+    """앵커를 빼고 프롬프트 글로만 쓰는 샷도 테이크에 담긴다(같은 구도라 앵커 하나로 두 샷을 쓰는 경우)."""
+    detail = await service.fetch_materials("S12", 1)
+    anchor_b = next(i for i in detail["inputs"] if i["kind"].startswith("anchor") and i.get("shot") == "B")
+    without_b = service.update_input("S12", 1, anchor_b["id"], use=False)
+    assert len(anchors(without_b)) == 2 and without_b["next_covers"] == "C01"
+    service.edit_shots("S12", 1, use={"A": False})
+    take = await generate(service, "S12", 1)
+    assert take["covers_text"] == "C01 B·C", "앵커가 빠진 B도 담은 샷에 들어간다"
+    assert [f["name"] for f in service.export_scene("S12", include_unpicked=True)["files"]] == ["S12_C01BC.mp4"]
+
+
 async def test_last_shot_of_one_cut_and_first_shot_of_the_next_become_one_take(service):
     await service.fetch_materials("S17", 1)
     detail = await service.import_shot("S17", 1, from_cut=2, from_shot="A")

@@ -482,7 +482,7 @@ class Service:
             shot["manual"] = shot.get("origin") is None
             shot["from"] = None if shot["own"] else f"{structure.cut_code(origin_cut)} 샷 {origin_label}"
             shot["input_count"] = sum(1 for i in record["inputs"] if i.get("shot") == shot["label"])
-        record["next_covers"] = structure.covers_text(record, {"covers": structure.covers_for(record, refs)})
+        record["next_covers"] = structure.covers_text(record, {"covers": structure.covers_for(record)})
         drafts = record["drafts"]
         for index, draft in enumerate(drafts):
             draft["diff"] = prompts.diff(drafts[index - 1]["prompt_en"], draft["prompt_en"]) if index else []
@@ -1594,7 +1594,7 @@ class Service:
                 "seconds": estimate["seconds"],
                 "aspect_ratio": morphic.ASPECT,
                 "refs": [{"tag": r["tag"], "input_id": r["input_id"], "title": r["title"]} for r in refs],
-                "covers": structure.covers_for(record, refs),
+                "covers": structure.covers_for(record),
                 "project_id": project_id,
                 "project_name": self.settings.get("morphic_project_name"),
                 "idempotency_key": uuid.uuid4().hex,
