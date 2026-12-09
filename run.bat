@@ -23,5 +23,8 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
+rem 노이즈 제거 보호 마스크용 모델(약 138MB)이 없으면 받는다. 처음 한 번만 걸리고, 못 받아도 앱은 켜진다(처음 쓸 때 다시 받는다).
+uv run python -m shadow_helper.weights
+if errorlevel 1 echo 보호 마스크 모델을 다 받지 못했습니다. 앱은 그대로 켜고, 보호 마스크를 처음 쓸 때 다시 받습니다.
 uv run shadow-helper %*
 if errorlevel 1 pause

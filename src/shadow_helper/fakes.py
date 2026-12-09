@@ -259,6 +259,7 @@ def d3d_transport(steps: int = 4) -> httpx.MockTransport:
     """작업 상태를 물어볼 때마다 조금씩 진행되는 가짜 depth-your-3d."""
     media: dict[str, dict[str, Any]] = {}
     jobs: dict[str, dict[str, Any]] = {}
+    received: list[dict[str, Any]] = []  # 받은 노이즈 제거 요청 본문(테스트에서 마스크를 확인한다)
 
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -296,6 +297,8 @@ def d3d_transport(steps: int = 4) -> httpx.MockTransport:
             kind = {"/api/upscale-jobs": "upscale", "/api/cleanup-jobs": "cleanup", "/api/clay-jobs": "clay"}[path]
             if (kind == "clay") != (source["kind"] == "video"):
                 return httpx.Response(400, json={"detail": "파일 종류가 맞지 않습니다."})
+            if kind == "cleanup":
+                received.append(body)
             job_id = uuid.uuid4().hex
             jobs[job_id] = {
                 "id": job_id,
@@ -345,7 +348,9 @@ def d3d_transport(steps: int = 4) -> httpx.MockTransport:
             return httpx.Response(200, content=make_png(1280 * scale, 548 * scale, TONES[2], 0.4), headers={"content-type": "image/png"})
         return httpx.Response(404, json={"detail": "Not Found"})
 
-    return httpx.MockTransport(handler)
+    transport = httpx.MockTransport(handler)
+    transport.cleanup_requests = received  # type: ignore[attr-defined]
+    return transport
 
 
 def _public(job: dict[str, Any]) -> dict[str, Any]:

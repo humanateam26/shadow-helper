@@ -22,7 +22,7 @@
    Morphic 로그인은 데스크톱 앱을 껐다 켠 뒤 새 세션에서 "Morphic 로그인해 줘"라고 하면 `morphic_login` 도구가 브라우저에 로그인 화면을 띄워 준다고도 알려 준다
    (설치한 세션에서는 MCP 도구가 아직 보이지 않는다).
 
-설치 스크립트가 하는 일: Git·uv·ffmpeg 설치, CLI 설치, `uv sync`, Claude Code·Codex에 `shadow-helper` MCP를 사용자 범위로 연결,
+설치 스크립트가 하는 일: Git·uv·ffmpeg 설치, CLI 설치, `uv sync`, 보호 마스크 모델 받기, Claude Code·Codex에 `shadow-helper` MCP를 사용자 범위로 연결,
 바탕화면 바로가기, 팀 폴더와 사내 서버 확인. 데스크톱 앱의 채팅 쪽 설정(claude_desktop_config.json)은 건드리지 않는다.
 
 사내 서버 주소와 프롬프트 스킬은 레포에 없고 사내 공유 드라이브의 팀 폴더(`H:\BRS\RND\agent\shadow-helper`)에 있다(README "팀 폴더와 사내 서버 주소").

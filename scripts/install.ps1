@@ -6,7 +6,7 @@
 # 하는 일
 #   1. 필요한 프로그램 설치: Git, uv(파이썬 실행기), ffmpeg(영상 길이 확인·잇기, 없어도 동작)
 #   2. 프롬프트를 쓸 CLI 설치: -Clis claude(기본) | codex | claude,codex | none
-#   3. 앱 패키지 준비(uv sync)
+#   3. 앱 패키지 준비(uv sync)와 노이즈 제거 보호 마스크용 모델 받기(약 138MB)
 #   4. 에이전트에 연결(MCP): Claude Code(데스크톱 앱의 Code 탭이 이것을 쓴다), Codex
 #      데스크톱 앱의 채팅 쪽 설정(claude_desktop_config.json)은 건드리지 않는다. 앱이 켜져 있는 동안 자기 설정을 그 파일에
 #      계속 써서 넣은 연결이 덮일 수 있고, 스토어판은 파일 위치도 다르다(2026-12-08 확인). 작업자는 Code 탭에서 쓴다.
@@ -173,6 +173,23 @@ Step '앱 패키지' {
     }
     finally { Pop-Location }
     Say 'OK' '앱 패키지 준비됨(.venv)'
+}
+
+Step '보호 마스크 모델' {
+    # 노이즈 제거 보호 마스크용 모델(약 138MB): 감지 모델은 Hugging Face, MobileSAM은 팀 폴더(H:)에서 받는다.
+    # 못 받아도 앱은 동작하고 run.bat과 앱이 다시 받으므로 실패로 치지 않고 [직접 할 일]로 알린다.
+    if (-not $script:uv) { throw 'uv가 없어 건너뜁니다.' }
+    Push-Location $repo
+    try {
+        $out = & $script:uv run python -m shadow_helper.weights 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            Show-Tail $out 6
+            $todo.Add('노이즈 제거 보호 마스크 모델을 다 받지 못했습니다. 인터넷과 사내 공유 드라이브(H:) 연결을 확인한 뒤 앱을 다시 켜면 받습니다(그 전에는 보호 마스크만 빠집니다).')
+            return
+        }
+    }
+    finally { Pop-Location }
+    Say 'OK' '보호 마스크 모델 준비됨'
 }
 
 # 4. 에이전트 연결(MCP) -------------------------------------------------------------

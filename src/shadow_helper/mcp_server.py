@@ -32,6 +32,7 @@ _base: str | None = None  # 마지막으로 찾은 앱 주소
 INSTRUCTIONS = """SHADOW Helper: Seedance 2.5 2D 애니메이션 작업(자료 → 전처리 → 프롬프트 → 생성 → 채택)을 컷 단위로 진행한다.
 순서: status → list_cuts → fetch_materials → prep(업스케일·블록아웃) → wait → 프롬프트 초안 → estimate → generate → wait → inspect_take → review_take.
 기다리기: prep·draft_with_cli·generate·finalize_take는 배경에서 돈다(생성은 보통 몇 분). 그 뒤에는 wait를 done=true가 될 때까지 바로 반복해 부르고, 그 사이 턴을 끝내거나 사용자에게 기다릴지 묻지 않는다. 실패하면 오류를 알려 준다. 같은 작업이 30분 넘게 running이면 멈추고 사용자에게 알린다.
+노이즈 제거(prep denoise)를 하기 전에 protect로 보호 마스크 안(얼굴은 크기별, 글자는 자동으로 찾음)을 만든다. 잘못 잡힌 것은 drop, 형태가 무너지면 안 되는 작은 프랍(폰·시계·목걸이·로고 등)은 props로 고쳐 안을 다듬는다. 그다음 미리보기 이미지를 사용자에게 보여 주고(파일을 보낼 수 있으면 보내고, 아니면 preview 경로를 알려 준다) 지킬 곳을 번호별로 말한 뒤 "이대로 / 고칠 곳 / 마스크 없이" 중 어떻게 할지 묻는다. 사용자가 답하기 전에는 denoise하지 않는다. 고치라고 하면 고쳐서 다시 보여 주고, 마스크 없이 하라고 하면 prep options {"protect": false}. 마스크는 denoise에 자동으로 함께 간다.
 검수: 생성이 끝나면 묻지 말고 바로 inspect_take로 그 테이크를 검수한다(1080p 완성은 같은 영상이라 다시 검수하지 않는다). 앱이 기계 검사(길이·하드컷·프레임 튐·검은 화면·멈춤)를 해 두었고, 보낸 앵커와 구간 첫 프레임을 위아래로 붙인 이미지 등을 준다. 이미지를 직접 보고 판단한 뒤 review_take(verdict, notes, revision)로 남기고, 사용자에게 판정·문제·수정 요청 초안을 알려 준다. 다시 생성할지는 사용자가 정한다(크레딧).
 한 번에 생성할 샷은 작업자가 정한다(edit_shots): 컷의 일부 샷만, 또는 다른 컷의 샷을 붙여서. 테이크는 담은 샷을 기록하고 채택도 그 단위다.
 씬의 채택본을 편집 프로그램으로 넘길 때는 export_scene.
@@ -133,6 +134,14 @@ def _path(scene: str, cut: int | str, tail: str = "") -> str:
     return f"/api/cuts/{scene}/{cut}{tail}"
 
 
+def _protect_line(entry: dict[str, Any] | None) -> str | None:
+    """입력에 만들어 둔 보호 마스크 한 줄 요약(denoise에 함께 간다)."""
+    if not entry:
+        return None
+    guarded = [r for r in entry.get("regions") or [] if r.get("tier") != "open"]
+    return f"보호 {len(guarded)}곳 · 화면의 {entry.get('protected', 0) * 100:.1f}%"
+
+
 def _cut_view(data: dict[str, Any], *, prompts: bool = False) -> dict[str, Any]:
     """컷 기록에서 대화에 필요한 것만 추린다."""
     folder = data.get("folder", "")
@@ -161,6 +170,7 @@ def _cut_view(data: dict[str, Any], *, prompts: bool = False) -> dict[str, Any]:
                 "seconds": meta.get("duration"),
                 "file": full(item.get("file")),
                 "error": item.get("error"),
+                "protect": _protect_line(item.get("protect")),
             }
         )
     drafts = [
@@ -384,9 +394,42 @@ async def edit_shots(
 @mcp.tool(structured_output=False)
 async def prep(scene: str, cut: int, operation: str, input_id: str, options: dict | None = None) -> str:
     """depth-your-3d 전처리를 시작한다. operation: upscale(앵커 이미지) | denoise(앵커 이미지) | blockout(프리비즈 영상 → depth+클레이).
-    options 예: {"scale": 4}. 끝나면 결과가 원본 대신 레퍼런스로 들어간다. 진행은 wait로 기다린다."""
+    options 예: {"scale": 4}. 끝나면 결과가 원본 대신 레퍼런스로 들어간다. 진행은 wait로 기다린다.
+    denoise는 그 입력에 protect로 만든 보호 마스크가 있으면 함께 보낸다. 먼저 protect로 마스크를 만들어 사용자에게 보여 주고
+    답을 받은 뒤에 부른다. 사용자가 마스크 없이 하라고 하면 options {"protect": false}."""
     body = {"operation": operation, "input_id": input_id, "options": options}
     return _dump({**_cut_view(await _call("POST", _path(scene, cut, "/prep"), body=body)), "next": NEXT_WAIT})
+
+
+@mcp.tool(structured_output=False)
+async def protect(
+    scene: str,
+    cut: int,
+    input_id: str,
+    props: list[list[float]] | None = None,
+    boxes: list[list[float]] | None = None,
+    drop: list[int] | None = None,
+    auto: list[str] | None = None,
+    redo: bool = False,
+    clear: bool = False,
+) -> list[Any] | str:
+    """노이즈 제거 때 원본 그대로 둘 곳(보호 마스크)을 이 PC에서 찾아 저장하고, 미리보기 이미지 경로를 돌려준다.
+    처음 부르면 auto(기본 ["face","text"])로 찾는다. 얼굴은 크기로 정한다: 화면 높이 45% 이상은 그대로(보호 안 함),
+    20~45%는 눈(모양대로)+코·입, 더 작거나 옆얼굴은 얼굴 전체. 안경은 따로 지키지 않는다.
+    결과에 미리보기 이미지가 함께 온다(preview는 그 파일 경로). 빨간 곳이 보호될 곳이고 번호는 regions와 같다.
+    이 마스크로 노이즈 제거할지는 사용자에게 이미지를 보여 주고 물어서 정한다(답을 받기 전에는 prep denoise를 부르지 않는다).
+    다시 부를 때는 찾은 영역을 유지한 채 고친다: drop=[번호](잘못 잡힌 글자·얼굴 빼기),
+    props=[[x0,y0,x1,y1]](작은 프랍을 박스로 주면 모양대로 따서 지킴), boxes=[[x0,y0,x1,y1]](박스 그대로 지킴).
+    좌표는 원본 이미지 픽셀 기준(regions의 box와 같은 기준). redo=true면 처음부터 다시 찾고, clear=true면 마스크를 지운다."""
+    body = {"auto": auto, "redo": redo, "props": props, "boxes": boxes, "drop": drop, "clear": clear}
+    data = await _call("POST", _path(scene, cut, f"/inputs/{input_id}/protect"), body=body)
+    if data.get("cleared"):
+        return _dump(data)
+    data["next"] = (
+        "이 미리보기를 사용자에게 보여 주고(파일을 보낼 수 있으면 preview 파일을 보내고, 아니면 경로를 알려 준다) 지킬 곳을 번호별로 말한 뒤 "
+        "'이대로 / 고칠 곳 / 마스크 없이' 중 어떻게 할지 묻는다. 답을 받은 뒤에만 prep(operation=denoise)."
+    )
+    return [_dump(data), Image(path=data["preview"])]
 
 
 # 한 번의 wait가 기다리는 최대 시간. 일부 클라이언트는 60초 안팎에서 도구 호출을 끊으므로 그 아래로 두고,

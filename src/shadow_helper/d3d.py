@@ -27,7 +27,8 @@ UPSCALE_DEFAULTS = {"scale": 2, "mode": "anime", "backend": "ai", "denoise": "no
 CLAY_DEFAULTS = {"mode": "head", "bg": "auto", "bg_mode": "overlay", "max_people": 2}
 ALLOWED = {
     "upscale": {"scale", "mode", "backend", "denoise", "image_format", "image_quality"},
-    "denoise": {"denoise", "steps", "guidance", "feather", "seed", "prompt"},
+    # mask: PNG data URL(255 = 다시 그릴 곳, 0 = 원본 유지). 보호 마스크(protect.py)가 채운다.
+    "denoise": {"denoise", "steps", "guidance", "feather", "seed", "prompt", "mask"},
     "blockout": {"mode", "smooth", "max_people", "hands", "bg", "bg_mode", "cuts"},
 }
 

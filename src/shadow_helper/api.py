@@ -35,6 +35,15 @@ class PrepBody(BaseModel):
     options: dict[str, Any] | None = None
 
 
+class ProtectBody(BaseModel):
+    auto: list[str] | None = None
+    redo: bool = False
+    props: list[list[float]] | None = None
+    boxes: list[list[float]] | None = None
+    drop: list[int] | None = None
+    clear: bool = False
+
+
 class DraftRunBody(BaseModel):
     instruction: str = ""
     base_version: int | None = None
@@ -266,6 +275,10 @@ def create_app(service: Service) -> FastAPI:
     @app.post("/api/cuts/{scene}/{cut}/prep")
     async def prep(scene: str, cut: str, body: PrepBody):
         return await service.start_prep(scene, cut, body.operation, body.input_id, body.options)
+
+    @app.post("/api/cuts/{scene}/{cut}/inputs/{input_id}/protect")
+    async def protect(scene: str, cut: str, input_id: str, body: ProtectBody):
+        return await service.protect_input(scene, cut, input_id, **body.model_dump())
 
     @app.post("/api/cuts/{scene}/{cut}/drafts/run")
     async def draft_run(scene: str, cut: str, body: DraftRunBody):

@@ -974,6 +974,10 @@ class Service:
         source_is_video = source["kind"] in prompts.VIDEO_KINDS
         if (spec["media"] == "video") != source_is_video:
             raise ServiceError(f"{spec['label']}은 {'영상' if spec['media'] == 'video' else '이미지'}에만 쓸 수 있습니다.")
+        # 노이즈 제거는 이 입력에 만들어 둔 보호 마스크(protect_input)를 함께 보낸다. options {"protect": false}면 빼고 보낸다.
+        mask = None
+        if operation == "denoise" and (options or {}).get("protect") is not False:
+            mask = (source.get("protect") or {}).get("mask")
         created: dict[str, Any] = {}
 
         def apply(data: dict[str, Any]) -> None:
@@ -988,7 +992,7 @@ class Service:
                     parent=source["id"],
                     status="queued",
                     use=False,
-                    job={"operation": operation, "id": None, "stage": "업로드 준비", "progress": 0.0, "options": options or {}},
+                    job={"operation": operation, "id": None, "stage": "업로드 준비", "progress": 0.0, "options": options or {}, "mask": mask},
                 )
             )
 
@@ -996,6 +1000,79 @@ class Service:
         activity = self._activity("prep", scene, cut, f"{spec['label']} ({source.get('shot') or source['id']})")
         self._spawn(activity, lambda: self._run_prep(scene, cut, created["id"], activity))
         return self.cut(scene, cut)
+
+    async def protect_input(
+        self,
+        scene: str,
+        cut: int | str,
+        input_id: str,
+        *,
+        auto: list[str] | None = None,
+        redo: bool = False,
+        props: list[list[float]] | None = None,
+        boxes: list[list[float]] | None = None,
+        drop: list[int] | None = None,
+        clear: bool = False,
+    ) -> dict[str, Any]:
+        """노이즈 제거 때 원본 그대로 둘 곳(보호 마스크)을 이 PC에서 찾아 저장하고 미리보기를 만든다.
+
+        처음(또는 redo)에는 auto(기본 face·text)로 찾고, 그 뒤에는 저장된 영역에서 drop(미리보기 번호)을 빼고
+        props(모양으로 딸 프랍 박스)·boxes(박스 그대로 지킬 곳)를 더한다. 픽셀 좌표는 원본 이미지 기준.
+        """
+        from . import protect
+
+        record = self.store.load(scene, cut)
+        source = next((i for i in record["inputs"] if i["id"] == input_id), None)
+        if source is None or not source.get("file") or source.get("status") != "ready":
+            raise ServiceError("보호 마스크를 만들 입력을 찾을 수 없습니다.", 404)
+        if source["kind"] in prompts.VIDEO_KINDS:
+            raise ServiceError("보호 마스크는 이미지에만 만들 수 있습니다.")
+        image_path = self.store.resolve(scene, cut, source["file"])
+        mask_rel, preview_rel = f"inputs/protect_{input_id}.png", f"inputs/protect_{input_id}_preview.jpg"
+        if clear:
+            for rel in (mask_rel, preview_rel):
+                self.store.resolve(scene, cut, rel).unlink(missing_ok=True)
+            self._patch_input(scene, cut, input_id, lambda i, _d: i.pop("protect", None))
+            return {"input": input_id, "cleared": True}
+
+        saved = source.get("protect") or {}
+        wanted = [w for w in (auto or ["face", "text"]) if w in ("face", "text")]
+        drop_set = {int(n) for n in drop or []}
+
+        def build() -> tuple[list[dict[str, Any]], dict[str, Any]]:
+            if redo or not saved.get("regions"):
+                regions = protect.detect(image_path, wanted)
+            else:
+                regions = [dict(r) for r in saved["regions"]]
+            unknown = sorted(n for n in drop_set if not 1 <= n <= len(regions))
+            if unknown:
+                raise protect.ProtectError(f"미리보기에 없는 번호입니다: {unknown} (1~{len(regions)})")
+            regions = [r for n, r in enumerate(regions, 1) if n not in drop_set]
+            regions += [protect.manual_region("prop", b) for b in props or []]
+            regions += [protect.manual_region("box", b) for b in boxes or []]
+            stats = protect.render(image_path, regions, self.store.resolve(scene, cut, mask_rel), self.store.resolve(scene, cut, preview_rel))
+            return regions, stats
+
+        try:
+            regions, stats = await asyncio.to_thread(build)
+        except protect.ProtectError as error:
+            raise ServiceError(str(error)) from error
+        entry = {
+            "mask": mask_rel,
+            "preview": preview_rel,
+            "regions": regions,
+            "auto": wanted if (redo or not saved.get("regions")) else saved.get("auto", wanted),
+            "protected": stats["protected"],
+            "at": now_iso(),
+        }
+        self._patch_input(scene, cut, input_id, lambda i, _d: i.update({"protect": entry}))
+        return {
+            "input": input_id,
+            "preview": str(self.store.resolve(scene, cut, preview_rel)),
+            "mask": str(self.store.resolve(scene, cut, mask_rel)),
+            "protected_percent": round(stats["protected"] * 100, 1),
+            "regions": protect.summarize(regions),
+        }
 
     def _patch_input(self, scene: str, cut: int | str, input_id: str, change: Callable[[dict[str, Any], dict[str, Any]], None]) -> None:
         def apply(data: dict[str, Any]) -> None:
@@ -1024,7 +1101,12 @@ class Service:
                     if fps and ready.get("cuts"):
                         video_meta["cut_times"] = [round(frame / fps, 2) for frame in ready["cuts"]]
                     self._patch_input(scene, cut, source["id"], lambda i, _d: i["meta"].update({k: v for k, v in video_meta.items() if v is not None}))
-                job = await client.start(operation, uploaded["id"], item["job"].get("options"))
+                job_options = dict(item["job"].get("options") or {})
+                if item["job"].get("mask"):
+                    from .protect import data_url
+
+                    job_options["mask"] = data_url(self.store.resolve(scene, cut, item["job"]["mask"]))
+                job = await client.start(operation, uploaded["id"], job_options)
                 job_id = job["id"]
                 self._patch_input(scene, cut, input_id, lambda i, _d: (i["job"].update({"id": job_id}), i.update({"status": "running"})))
             last = (-1.0, "")
