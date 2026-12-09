@@ -87,7 +87,7 @@ def test_export_removes_cuts_that_are_no_longer_picked_but_keeps_other_files(sce
 
     result = scene.export_scene("S17")
     assert result["removed"] == ["S17_C02.mp4"]
-    assert sorted(p.name for p in folder.iterdir()) == [".shadow-helper-export.json", "S17_C01.mp4", "S17_C02_편집본.mp4", "S17_C05.mp4", "S17_목록.txt", "내가 넣은 음악.wav"]
+    assert sorted(p.name for p in folder.iterdir()) == [".shadow-helper-export.json", "S17.xml", "S17_C01.mp4", "S17_C02_편집본.mp4", "S17_C05.mp4", "S17_목록.txt", "내가 넣은 음악.wav"]
 
 
 def test_export_with_nothing_picked_says_what_to_do(service):
@@ -139,3 +139,115 @@ def test_reel_and_export_over_the_local_api(scene):
         assert [f["cut"] for f in exported["files"]] == ["C01", "C02", "C05"]
         nothing = client.post("/api/scenes/S99/export", json={})
         assert nothing.status_code == 409 and "내보낼 영상이 없습니다" in nothing.json()["detail"]
+
+
+# 프리미어 시퀀스 XML과 편집자용 zip -------------------------------------------------
+def _sequence(xml_text: str):
+    import xml.etree.ElementTree as ET
+
+    assert xml_text.startswith('<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE xmeml>')
+    return ET.fromstring(xml_text.split("\n", 2)[2]).find("sequence")
+
+
+def test_sequence_xml_lays_clips_end_to_end_and_links_sound():
+    from shadow_helper import premiere
+
+    clips = [
+        {"name": "S17_C01", "file_name": "S17_C01.mp4", "url": "clips/S17_C01.mp4", "duration": 4.0, "width": 992, "height": 432, "fps": 24, "audio": False, "marker": ("C01 T2", "손 동작 좋음")},
+        {"name": "S17_C02", "file_name": "S17_C02.mp4", "url": "clips/S17_C02.mp4", "duration": 5.5, "width": 2560, "height": 1080, "fps": 24, "audio": True, "marker": None},
+    ]
+    sequence = _sequence(premiere.sequence_xml("S17 채택본", clips))
+    assert sequence.findtext("name") == "S17 채택본"
+    assert sequence.findtext("duration") == str(96 + 132)
+    fmt = sequence.find("media/video/format/samplecharacteristics")
+    assert (fmt.findtext("width"), fmt.findtext("height"), fmt.findtext("rate/timebase")) == ("2560", "1080", "24"), "가장 큰 클립 크기"
+
+    video = sequence.findall("media/video/track/clipitem")
+    assert [(c.findtext("start"), c.findtext("end")) for c in video] == [("0", "96"), ("96", "228")]
+    assert [c.find("file").findtext("pathurl") for c in video] == ["clips/S17_C01.mp4", "clips/S17_C02.mp4"]
+    assert video[0].findtext("marker/name") == "C01 T2" and video[0].findtext("marker/comment") == "손 동작 좋음"
+    assert video[0].find("link") is None, "소리가 없는 클립은 묶을 것이 없다"
+    # 다빈치는 클립 마커를 가져오지 않아서, 같은 내용을 클립이 시작하는 자리의 시퀀스 마커로도 적는다.
+    assert [(m.findtext("name"), m.findtext("comment"), m.findtext("in")) for m in sequence.findall("marker")] == [("C01 T2", "손 동작 좋음", "0")]
+
+    # 소리가 있는 클립만 오디오 트랙 두 개에 놓이고, 파일은 영상 쪽 정의를 참조한다.
+    tracks = sequence.findall("media/audio/track")
+    assert [[c.findtext("start") for c in t.findall("clipitem")] for t in tracks] == [["96"], ["96"]]
+    left = tracks[0].find("clipitem")
+    assert left.find("file").attrib == {"id": "file-2"} and len(left.find("file")) == 0
+    assert [l.findtext("linkclipref") for l in video[1].findall("link")] == ["clipitem-2", "clipitem-2-a1", "clipitem-2-a2"]
+
+
+def test_sequence_xml_marks_fractional_fps_as_ntsc():
+    from shadow_helper import premiere
+
+    clip = {"name": "a", "file_name": "a.mp4", "url": "a.mp4", "duration": 1.0, "fps": 23.976}
+    sequence = _sequence(premiere.sequence_xml("s", [clip]))
+    assert (sequence.findtext("rate/timebase"), sequence.findtext("rate/ntsc"), sequence.findtext("duration")) == ("24", "TRUE", "24")
+
+
+def test_premiere_urls():
+    from shadow_helper import premiere
+
+    assert premiere.relative_url(r"clips\S17 C01.mp4") == "clips/S17%20C01.mp4"
+    url = premiere.path_url(Path("D:/작업/S17_C01.mp4"))
+    assert url.startswith("file://localhost/") and url.endswith("/S17_C01.mp4") and "%EC%9E%91%EC%97%85" in url
+
+
+def test_export_writes_a_sequence_xml_pointing_at_the_exported_files(scene):
+    from shadow_helper import premiere
+
+    result = scene.export_scene("S17")
+    xml_file = Path(result["xml"])
+    assert xml_file.name == "S17.xml" and xml_file.parent == Path(result["folder"])
+    sequence = _sequence(xml_file.read_text(encoding="utf-8"))
+    video = sequence.findall("media/video/track/clipitem")
+    assert [c.findtext("name") for c in video] == ["S17_C01", "S17_C05"]
+    assert [c.find("file").findtext("pathurl") for c in video] == [premiere.path_url(Path(f["path"])) for f in result["files"]]
+    assert video[0].findtext("marker/name") == "C01 T2"
+    assert [(m.findtext("name"), m.findtext("in")) for m in sequence.findall("marker")] == [("C01 T2", "0"), ("C05 T1", "96")]
+    assert result["package"] is None and not (xml_file.parent / "S17_편집용.zip").exists()
+
+
+def test_package_bundles_joined_clips_and_a_folder_relative_xml(scene, monkeypatch):
+    import zipfile
+
+    # ffmpeg가 없는 PC에서도 zip은 만든다. 합본은 빠지고 그 사실을 목록에 적는다.
+    monkeypatch.setattr(media.shutil, "which", lambda name: None)
+    scene.memo("S17", 1, "T2", "손 동작 좋음")
+    result = scene.export_scene("S17", package=True)
+    assert result["joined"] is None and "ffmpeg" in result["join_error"]
+    package = Path(result["package"])
+    assert package.name == "S17_편집용.zip"
+    with zipfile.ZipFile(package) as bundle:
+        assert sorted(bundle.namelist()) == ["S17.xml", "S17_list.txt", "clips/S17_C01.mp4", "clips/S17_C05.mp4"]
+        assert bundle.read("clips/S17_C01.mp4") == fakes.clip("clip_gray.mp4")
+        sequence = _sequence(bundle.read("S17.xml").decode("utf-8"))
+        guide = bundle.read("S17_list.txt").decode("utf-8")
+    video = sequence.findall("media/video/track/clipitem")
+    assert [c.find("file").findtext("pathurl") for c in video] == ["clips/S17_C01.mp4", "clips/S17_C05.mp4"]
+    assert video[0].findtext("marker/comment") == "손 동작 좋음"
+    assert video[0].findtext("duration") == "96", "ffprobe가 없으면 테이크 기록의 길이를 쓴다"
+    assert "미디어 연결" in guide and "합본은 만들지 못해" in guide
+    assert not list(package.parent.glob("*.part.zip"))
+
+    # 묶지 않고 다시 내보내면 예전 zip을 지운다.
+    again = scene.export_scene("S17")
+    assert "S17_편집용.zip" in again["removed"] and not package.exists()
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="ffmpeg가 있어야 합본을 만든다")
+def test_package_puts_the_joined_file_on_top(scene):
+    import zipfile
+
+    result = scene.export_scene("S17", package=True)
+    assert result["joined"] and result["join_error"] is None
+    with zipfile.ZipFile(result["package"]) as bundle:
+        assert "S17_joined.mp4" in bundle.namelist()
+        assert bundle.getinfo("clips/S17_C01.mp4").compress_type == zipfile.ZIP_STORED
+
+
+def test_package_over_the_local_api(scene):
+    with TestClient(create_app(scene)) as client:
+        exported = client.post("/api/scenes/S17/export", json={"package": True}).json()
+        assert exported["package"].endswith("S17_편집용.zip") and exported["xml"].endswith("S17.xml")

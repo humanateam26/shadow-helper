@@ -385,7 +385,7 @@ function renderBoard() {
 // 씬 이어보기 -------------------------------------------------------------------
 // 채택본(없으면 최신 테이크)을 컷 순서대로 이어 본다. 플레이어는 한 번만 그리고 직접 다룬다.
 // 3초마다 다시 읽어도 재생 중인 영상이 끊기지 않게 하기 위해서다.
-const reelUi = () => (state.ui[`reel:${state.route.scene}`] ||= { index: null, over: {}, auto: true, joined: false, unpicked: false, result: null, exporting: false });
+const reelUi = () => (state.ui[`reel:${state.route.scene}`] ||= { index: null, over: {}, auto: true, joined: false, unpicked: false, pack: false, result: null, exporting: false });
 
 function reelItems() {
   const ui = reelUi();
@@ -436,11 +436,13 @@ function renderReel() {
   shell(['reel-head', 'reel-stage', 'reel-now', 'reel-strip']);
   const missing = items.filter((c) => !c.picked).map((c) => c.name);
   let result = '';
-  if (ui.exporting) result = '<p class="note run"><span class="row"><i class="spin"></i>내보내는 중입니다. 한 파일로 이을 때는 조금 걸립니다.</span></p>';
+  if (ui.exporting) result = '<p class="note run"><span class="row"><i class="spin"></i>내보내는 중입니다. 한 파일로 잇거나 zip으로 묶을 때는 조금 걸립니다.</span></p>';
   else if (ui.result) {
     const x = ui.result;
     result = `<div class="note"><p><strong>${x.files.length}개 컷</strong>을 내보냈습니다: <span class="mono">${esc(x.folder)}</span></p>
       ${x.joined ? `<p>이어 붙인 파일: <span class="mono">${esc(x.joined.split(/[\\/]/).pop())}</span></p>` : ''}
+      ${x.xml ? `<p>프리미어 시퀀스: <span class="mono">${esc(x.xml.split(/[\\/]/).pop())}</span> <span class="dim">(파일 &gt; 가져오기로 열면 컷 순서대로 놓입니다)</span></p>` : ''}
+      ${x.package ? `<p>편집자용 묶음: <span class="mono">${esc(x.package.split(/[\\/]/).pop())}</span> <span class="dim">(합본 · clips 폴더의 개별 클립 · 시퀀스 XML)</span></p>` : ''}
       ${x.skipped.length ? `<p>빠진 컷: ${esc(x.skipped.join(', '))}</p>` : ''}
       <p class="dim">프리미어나 캡컷에는 이 폴더의 파일을 이름순으로 끌어다 놓으면 컷 순서대로 들어갑니다. 채택을 바꾸고 다시 내보내면 같은 이름의 파일이 바뀝니다.</p></div>
       ${x.join_error ? `<p class="note fail">${esc(x.join_error)}</p>` : ''}`;
@@ -451,7 +453,8 @@ function renderReel() {
       <div class="title-row"><h1>${esc(scene)}</h1><span>이어보기</span><p class="muted">구간 ${items.length}개 · 영상 ${r.playable}개 · 채택 ${r.picked}개 · 약 ${Number(r.seconds).toFixed(1)}초</p></div>
       <div class="row">
         <label class="check"><input type="checkbox" data-change="reel-opt" data-key="unpicked"${ui.unpicked ? ' checked' : ''}>채택 안 된 컷은 최신 테이크로</label>
-        <label class="check"><input type="checkbox" data-change="reel-opt" data-key="joined"${ui.joined ? ' checked' : ''}>한 파일로도 잇기</label>
+        <label class="check"><input type="checkbox" data-change="reel-opt" data-key="joined"${ui.joined || ui.pack ? ' checked' : ''}${ui.pack ? ' disabled' : ''}>한 파일로도 잇기</label>
+        <label class="check" title="합본과 개별 클립, 프리미어 XML을 zip 하나로 묶습니다"><input type="checkbox" data-change="reel-opt" data-key="pack"${ui.pack ? ' checked' : ''}>편집자용 zip도 만들기</label>
         <button class="btn primary" data-act="reel-export"${ui.exporting || !r.playable ? ' disabled' : ''}>채택본 내보내기</button>
         ${r.exported || ui.result ? '<button class="btn" data-act="reel-open-folder">내보낸 폴더 열기</button>' : ''}
       </div>
@@ -1416,7 +1419,7 @@ const actions = {
     ui.exporting = true;
     ui.result = null;
     renderReel();
-    const result = await run(() => api('POST', `/api/scenes/${enc(state.route.scene)}/export`, { joined: ui.joined, include_unpicked: ui.unpicked }));
+    const result = await run(() => api('POST', `/api/scenes/${enc(state.route.scene)}/export`, { joined: ui.joined || ui.pack, include_unpicked: ui.unpicked, package: ui.pack }));
     ui.exporting = false;
     ui.result = result;
     renderReel();

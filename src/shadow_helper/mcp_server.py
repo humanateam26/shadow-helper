@@ -524,11 +524,12 @@ async def review_take(scene: str, cut: int, take: str, pick: bool | None = None,
 
 
 @mcp.tool(structured_output=False)
-async def export_scene(scene: str, joined: bool = False, include_unpicked: bool = False) -> str:
-    """씬의 채택본을 컷 순서대로 한 폴더(<작업 폴더>/exports/<씬>)에 <씬>_C##.mp4로 모은다. 프리미어·캡컷에 그대로 끌어다 놓는 용도.
+async def export_scene(scene: str, joined: bool = False, include_unpicked: bool = False, package: bool = False) -> str:
+    """씬의 채택본을 컷 순서대로 한 폴더(<작업 폴더>/exports/<씬>)에 <씬>_C##.mp4로 모으고, 그 순서로 놓은 프리미어 시퀀스 XML(<씬>.xml)도 쓴다.
     이름이 고정이라 채택을 바꾸고 다시 부르면 같은 파일이 바뀐다. joined=true면 한 파일로 이은 확인용 영상(<씬>_joined.mp4)도 만든다(ffmpeg 필요).
+    package=true면 편집자에게 넘길 <씬>_편집용.zip(합본 + clips 폴더의 개별 클립 + XML)을 만든다(joined도 켜짐).
     include_unpicked=true면 채택 전인 컷은 최신 테이크를 넣는다. 크레딧은 쓰지 않는다."""
-    data = await _call("POST", f"/api/scenes/{scene}/export", body={"joined": joined, "include_unpicked": include_unpicked})
+    data = await _call("POST", f"/api/scenes/{scene}/export", body={"joined": joined, "include_unpicked": include_unpicked, "package": package})
     return _out(
         {
             "folder": data["folder"],
@@ -536,6 +537,8 @@ async def export_scene(scene: str, joined: bool = False, include_unpicked: bool 
             "skipped_cuts": data["skipped"],
             "joined": data["joined"],
             "join_error": data["join_error"],
+            "premiere_xml": data["xml"],
+            "package": data["package"],
         }
     )
 

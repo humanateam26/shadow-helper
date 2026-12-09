@@ -94,6 +94,7 @@ class ShotsBody(BaseModel):
 class ExportBody(BaseModel):
     joined: bool = False
     include_unpicked: bool = False
+    package: bool = False
 
 
 class PathBody(BaseModel):
@@ -191,7 +192,7 @@ def create_app(service: Service) -> FastAPI:
     @app.post("/api/scenes/{scene}/export")
     async def export_scene(scene: str, body: ExportBody):
         # 파일 복사와 ffmpeg 실행이 있어 다른 요청을 막지 않게 따로 돌린다.
-        return await asyncio.to_thread(service.export_scene, scene, joined=body.joined, include_unpicked=body.include_unpicked)
+        return await asyncio.to_thread(service.export_scene, scene, joined=body.joined, include_unpicked=body.include_unpicked, package=body.package)
 
     @app.post("/api/scenes/{scene}/export/open-folder")
     async def open_export_folder(scene: str):

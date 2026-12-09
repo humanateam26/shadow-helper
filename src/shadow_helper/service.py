@@ -10,6 +10,7 @@ import json
 import shutil
 import time
 import uuid
+import zipfile
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
@@ -17,7 +18,7 @@ from urllib.parse import quote
 
 import httpx
 
-from . import clis, d3d, media, mk, morphic, paths, ports, pricing, prompts, scenario, structure, team
+from . import clis, d3d, media, mk, morphic, paths, ports, premiere, pricing, prompts, scenario, structure, team
 from .settings import EFFORTS, Settings
 from .store import RUNNING, Store, cut_label, cut_number, now_iso, summarize, take_credits
 
@@ -2011,16 +2012,20 @@ class Service:
             "exported": folder.is_dir() and any(folder.glob("*.mp4")),
         }
 
-    def export_scene(self, scene: str, *, joined: bool = False, include_unpicked: bool = False) -> dict[str, Any]:
+    def export_scene(self, scene: str, *, joined: bool = False, include_unpicked: bool = False, package: bool = False) -> dict[str, Any]:
         """채택본을 순서대로 한 폴더에 모은다. 편집 프로그램에 이름순으로 끌어다 놓으면 순서대로 들어간다.
 
         이름은 테이크가 담은 샷을 따른다: 컷 전체면 <씬>_C03.mp4, 몇 샷이면 <씬>_C01AB.mp4, 컷을 넘으면 <씬>_C01C-C02A.mp4.
         테이크 번호는 이름에 넣지 않는다. 채택을 바꾸고 다시 내보내면 같은 파일이 바뀌어 편집 프로젝트가 따라온다.
+        같은 폴더에 클립을 순서대로 놓은 프리미어 시퀀스 XML(<씬>.xml)도 쓴다.
+        package=True면 편집자에게 넘길 <씬>_편집용.zip(합본 + clips 폴더의 개별 클립 + XML + 목록)도 만든다. 합본이 들어가므로 joined도 켠다.
         """
+        joined = joined or package
         prefix = paths.safe_name(scene)
         folder = self.export_dir(scene)
         files: list[dict[str, Any]] = []
         sources: list[Path] = []
+        takes: list[dict[str, Any]] = []
         skipped: list[str] = []
         records = self.store.list_cuts(scene)
         covered, _ = structure.scene_coverage(records)
@@ -2040,6 +2045,7 @@ class Service:
                 if any(item["name"] == name for item in files):
                     name = f"{prefix}_{structure.export_stem(record, take)}_{take['id']}{source.suffix.lower()}"
                 sources.append(source)
+                takes.append(take)
                 files.append(
                     {
                         "cut": record["label"],
@@ -2061,11 +2067,12 @@ class Service:
             before = set()
         wanted = {item["name"] for item in files}
         joined_name = f"{prefix}_joined.mp4"
+        package_name = f"{prefix}_편집용.zip"
         removed = []
         for old in folder.iterdir():
             # 이 기능이 만든 파일만 정리한다. 작업자가 넣어 둔 다른 파일은 건드리지 않는다.
             legacy = old.name.startswith(f"{prefix}_C") and old.stem[len(prefix) + 2 :].isdigit()
-            if old.is_file() and old.name not in wanted and old.name != joined_name and (old.name in before or legacy):
+            if old.is_file() and old.name not in wanted and old.name not in (joined_name, package_name) and (old.name in before or legacy):
                 old.unlink()
                 removed.append(old.name)
         for item, source in zip(files, sources):
@@ -2083,6 +2090,8 @@ class Service:
             "removed": removed,
             "joined": None,
             "join_error": None,
+            "xml": None,
+            "package": None,
         }
         joined_file = folder / joined_name
         if joined:
@@ -2096,12 +2105,83 @@ class Service:
             joined_file.unlink()
             removed.append(joined_file.name)
         manifest.write_text(json.dumps({"files": sorted(wanted)}, ensure_ascii=False), encoding="utf-8")
+
+        clips = [self._edit_clip(item, take, Path(item["path"])) for item, take in zip(files, takes)]
+        sequence_name = f"{scene} 채택본"
+        xml_file = folder / f"{prefix}.xml"
+        xml_file.write_text(
+            premiere.sequence_xml(sequence_name, [{**clip, "url": premiere.path_url(Path(item["path"]))} for clip, item in zip(clips, files)]),
+            encoding="utf-8",
+        )
+        result["xml"] = str(xml_file)
+
         lines = [f"{scene} 내보내기 {now_iso()}", ""]
         lines += [f"{item['name']}\t{item['covers']}\t{item['take']}\t{'채택' if item['picked'] else '채택 전(최신 테이크)'}" for item in files]
         if skipped:
             lines += ["", "빠진 컷: " + ", ".join(skipped)]
-        (folder / f"{prefix}_목록.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        (folder / f"{prefix}_목록.txt").write_text("\n".join(lines + ["", f"프리미어: 파일 > 가져오기로 {xml_file.name}을 열면 컷 순서대로 놓인 시퀀스가 생깁니다."]) + "\n", encoding="utf-8")
+
+        package_file = folder / package_name
+        if package:
+            self._write_package(package_file, prefix, sequence_name, files, clips, joined_file if result["joined"] else None, lines)
+            result["package"] = str(package_file)
+        elif package_file.exists():
+            # 구성이 바뀌었을 수 있으니 예전에 묶은 zip을 남겨 두지 않는다.
+            package_file.unlink()
+            removed.append(package_file.name)
         return result
+
+    @staticmethod
+    def _edit_clip(item: dict[str, Any], take: dict[str, Any], path: Path) -> dict[str, Any]:
+        """시퀀스 XML에 넣을 클립 정보. ffprobe가 없으면 테이크 기록의 값을 쓴다."""
+        meta = {**(take.get("meta") or {}), **media.info(path)}
+        memo = (take.get("memo") or "").strip()
+        return {
+            "name": path.stem,
+            "file_name": path.name,
+            "duration": meta.get("duration") or take.get("seconds") or 0,
+            "width": meta.get("width"),
+            "height": meta.get("height"),
+            "fps": meta.get("fps"),
+            "audio": media.has_audio(path),
+            "marker": (f"{item['covers']} {take['id']}", memo or ("채택" if item["picked"] else "채택 전(최신 테이크)")),
+        }
+
+    @staticmethod
+    def _write_package(
+        target: Path,
+        prefix: str,
+        sequence_name: str,
+        files: list[dict[str, Any]],
+        clips: list[dict[str, Any]],
+        joined_file: Path | None,
+        lines: list[str],
+    ) -> None:
+        """편집자에게 넘길 zip. 합본은 맨 위, 개별 클립은 clips 폴더, XML은 clips 폴더 기준 경로로 적는다.
+
+        zip 안의 이름은 영문·숫자만 쓴다(압축 프로그램에 따라 한글 이름이 깨질 수 있어서).
+        """
+        xml = premiere.sequence_xml(sequence_name, [{**clip, "url": premiere.relative_url(f"clips/{item['name']}")} for clip, item in zip(clips, files)])
+        guide = [
+            "",
+            "프리미어에서 여는 법",
+            f"1. 압축을 풀고 파일 > 가져오기로 {prefix}.xml을 엽니다. 컷 순서대로 놓인 시퀀스가 생깁니다.",
+            "2. 영상이 오프라인으로 나오면 '미디어 연결' 창에서 clips 폴더의 파일 하나를 지정합니다. 나머지도 함께 연결됩니다.",
+            f"{prefix}_joined.mp4는 전체를 한 파일로 이은 확인용입니다." if joined_file else "합본은 만들지 못해 넣지 않았습니다(ffmpeg 필요).",
+        ]
+        part = target.with_name(target.stem + ".part.zip")
+        try:
+            with zipfile.ZipFile(part, "w") as bundle:
+                if joined_file:
+                    bundle.write(joined_file, joined_file.name, compress_type=zipfile.ZIP_STORED)
+                for item in files:
+                    # 영상은 이미 압축돼 있어 다시 압축하지 않는다.
+                    bundle.write(item["path"], f"clips/{item['name']}", compress_type=zipfile.ZIP_STORED)
+                bundle.writestr(f"{prefix}.xml", xml, compress_type=zipfile.ZIP_DEFLATED)
+                bundle.writestr(f"{prefix}_list.txt", "\n".join(lines + guide) + "\n", compress_type=zipfile.ZIP_DEFLATED)
+            part.replace(target)
+        finally:
+            part.unlink(missing_ok=True)
 
     # 전체 기록 ---------------------------------------------------------------
     def log(self, *, day: str | None = None, scene: str | None = None, status: str | None = None, query: str = "") -> dict[str, Any]:
