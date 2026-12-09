@@ -83,6 +83,21 @@ def test_wait_keeps_going_until_the_work_is_done(client):
     assert done["done"] is True and done["recent_errors"] == ["T1 생성: 크레딧 부족"] and "reference_order" in done
 
 
+def test_finished_takes_are_handed_to_the_agent_for_review(client):
+    """대화로 생성을 시킨 에이전트가 끝난 테이크를 묻지 않고 검수하도록, wait가 끝나면 검수할 테이크를 알려 준다."""
+    cut = client.post("/api/cuts/S17/3/materials").json()
+    from datetime import datetime
+
+    now = datetime.now().astimezone().isoformat(timespec="seconds")
+    take = {"id": "T1", "status": "done", "file": "takes/T1.mp4", "finished_at": now, "check": {"verdict": "warn", "issues": ["3.3초 튐 의심"]}}
+    done = mcp_server._wait_result({**cut, "takes": [take], "activities": []}, 3)
+    assert done["to_inspect"] == ["T1"] and "inspect_take" in done["next"]
+    assert done["takes"][0]["check"] == "확인 필요 (1건)"
+    reviewed = mcp_server._wait_result({**cut, "takes": [{**take, "review": {"verdict": "ok"}}], "activities": []}, 3)
+    assert "to_inspect" not in reviewed and reviewed["takes"][0]["review"] == "ok"
+    assert "inspect_take" in mcp_server.INSTRUCTIONS and "묻지 말고" in mcp_server.INSTRUCTIONS
+
+
 async def test_wait_tool_does_not_ask_the_agent_for_its_context():
     tools = {t.name: t for t in await mcp_server.mcp.list_tools()}
     assert set(tools["wait"].inputSchema["properties"]) == {"scene", "cut", "seconds"}

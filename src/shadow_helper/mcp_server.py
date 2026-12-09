@@ -20,7 +20,7 @@ from datetime import datetime
 from typing import Any
 
 import httpx
-from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.fastmcp import Context, FastMCP, Image
 
 from . import paths, ports
 
@@ -30,8 +30,9 @@ FIXED_PORT = int(os.environ["SHADOW_HELPER_PORT"]) if os.environ.get("SHADOW_HEL
 _base: str | None = None  # 마지막으로 찾은 앱 주소
 
 INSTRUCTIONS = """SHADOW Helper: Seedance 2.5 2D 애니메이션 작업(자료 → 전처리 → 프롬프트 → 생성 → 채택)을 컷 단위로 진행한다.
-순서: status → list_cuts → fetch_materials → prep(업스케일·블록아웃) → wait → 프롬프트 초안 → estimate → generate → wait → review_take.
-기다리기: prep·draft_with_cli·generate·finalize_take는 배경에서 돈다(생성은 보통 몇 분). 그 뒤에는 wait를 done=true가 될 때까지 바로 반복해 부르고, 그 사이 턴을 끝내거나 사용자에게 기다릴지 묻지 않는다. 끝나면 결과(테이크 파일·오류)를 알려 준다. 같은 작업이 30분 넘게 running이면 멈추고 사용자에게 알린다.
+순서: status → list_cuts → fetch_materials → prep(업스케일·블록아웃) → wait → 프롬프트 초안 → estimate → generate → wait → inspect_take → review_take.
+기다리기: prep·draft_with_cli·generate·finalize_take는 배경에서 돈다(생성은 보통 몇 분). 그 뒤에는 wait를 done=true가 될 때까지 바로 반복해 부르고, 그 사이 턴을 끝내거나 사용자에게 기다릴지 묻지 않는다. 실패하면 오류를 알려 준다. 같은 작업이 30분 넘게 running이면 멈추고 사용자에게 알린다.
+검수: 생성이 끝나면 묻지 말고 바로 inspect_take로 그 테이크를 검수한다(1080p 완성은 같은 영상이라 다시 검수하지 않는다). 앱이 기계 검사(길이·하드컷·프레임 튐·검은 화면·멈춤)를 해 두었고, 보낸 앵커와 구간 첫 프레임을 위아래로 붙인 이미지 등을 준다. 이미지를 직접 보고 판단한 뒤 review_take(verdict, notes, revision)로 남기고, 사용자에게 판정·문제·수정 요청 초안을 알려 준다. 다시 생성할지는 사용자가 정한다(크레딧).
 한 번에 생성할 샷은 작업자가 정한다(edit_shots): 컷의 일부 샷만, 또는 다른 컷의 샷을 붙여서. 테이크는 담은 샷을 기록하고 채택도 그 단위다.
 씬의 채택본을 편집 프로그램으로 넘길 때는 export_scene.
 프롬프트 초안은 두 가지 중 하나로 만든다. (1) get_brief로 스킬 파일 경로와 요청문을 받아 직접 스킬을 읽고 쓴 뒤 save_draft, (2) draft_with_cli로 작업자 PC의 CLI에 맡긴다.
@@ -181,6 +182,8 @@ def _cut_view(data: dict[str, Any], *, prompts: bool = False) -> dict[str, Any]:
             "error": take.get("error"),
             "picked": take["id"] in (data.get("picked") or []),
             "covers": take.get("covers_text"),
+            "check": _check_line(take.get("check")),
+            "review": (take.get("review") or {}).get("verdict"),
         }
         if take.get("draft"):
             # 드래프트 테이크: 1080p로 완성할 수 있는지, 완성 상태
@@ -228,6 +231,16 @@ def _cut_view(data: dict[str, Any], *, prompts: bool = False) -> dict[str, Any]:
         keep = {"label", "runtime_seconds", "summary", "note", "shot_size", "lens", "camera_position", "movement", "directing_point", "dof", "primary_focus", "focus_planes", "focus_transition", "focus_purpose"}
         view["conti"] = [{k: v for k, v in s.items() if k in keep} for s in data.get("shots") or [] if s.get("use") is not False]
     return _clean(view)
+
+
+CHECK_WORD = {"pass": "통과", "warn": "확인 필요", "fail": "불합격", "error": "검사 못 함"}
+
+
+def _check_line(check: dict[str, Any] | None) -> str | None:
+    if not check:
+        return None
+    issues = check.get("issues") or []
+    return CHECK_WORD.get(check.get("verdict"), check.get("verdict")) + (f" ({len(issues)}건)" if issues else "")
 
 
 def _out(value: Any) -> str:
@@ -408,6 +421,14 @@ def _wait_result(data: dict[str, Any], waited_s: int) -> dict[str, Any]:
     failed = [f"{a['title']}: {a['error']}" for a in activities[:3] if a["status"] == "error"]
     if failed:
         view["recent_errors"] = failed
+    fresh = [
+        t["id"]
+        for t in data["takes"]
+        if t["status"] == "done" and not t.get("review") and (_minutes_since(t.get("finished_at")) or 0) <= 120
+    ]
+    if fresh:
+        view["to_inspect"] = fresh
+        view["next"] = "묻지 말고 inspect_take로 검수한 뒤 review_take로 남기고 사용자에게 알린다"
     return view
 
 
@@ -509,17 +530,87 @@ async def generate(
     return _out({"take": take["id"], "status": take["status"], "credits_estimated": take["credits_estimated"], "project": take["project_name"], "next": NEXT_WAIT})
 
 
+INSPECT_GUIDE = (
+    "이미지를 직접 보고 판단한다. 기계 검사는 의심 표시일 뿐이다(2D는 일부러 멈추거나 장면이 바뀌기도 한다). "
+    "볼 것: 구간 첫 프레임이 보낸 앵커와 같은 캐릭터·의상·색·배경·구도인지(앵커 없이 이어 만든 샷은 앞 앵커와 이어지는지, 색·표정이 갑자기 튀지 않는지), "
+    "프롬프트와 콘티의 동작·연기·카메라가 나오는지, 얼굴·손·소품이 깨지지 않았는지, 하드컷이 의도한 자리에만 있는지. "
+    "세부가 작으면 zoom_at·zoom_region으로 확대해 본다(단순 확대). 끝 프레임까지 보려면 more=true. "
+    "그다음 review_take(verdict=ok|check|problem, notes=무엇이 어디서 왜, revision=다음 생성 때 고칠 수정 요청 초안)로 남기고 사용자에게 알린다. 다시 생성은 하지 않는다."
+)
+
+
 @mcp.tool(structured_output=False)
-async def review_take(scene: str, cut: int, take: str, pick: bool | None = None, memo: str | None = None) -> str:
-    """테이크를 채택(pick=true)하거나 채택을 풀고(pick=false), 메모를 남긴다.
-    한 컷에서 담은 샷이 겹치지 않는 테이크는 함께 채택된다(샷 A만 담은 T1과 샷 B만 담은 T2). 같은 샷을 담은 채택본이 있으면 바뀐다."""
+async def inspect_take(
+    scene: str, cut: int, take: str, more: bool = False, refresh: bool = False, zoom_at: float | None = None, zoom_region: list[float] | None = None
+) -> list:
+    """끝난 테이크를 검수한다(크레딧 없음). 앱의 기계 검사 결과(길이·하드컷 수·프레임 튐 의심·검은 화면·멈춤), 프롬프트, 담은 샷의 콘티와 함께
+    검수용 이미지를 준다: 구간마다 [보낸 앵커 / 구간 첫 프레임]을 위아래로 붙인 것, 구간 중간 프레임, 튐 의심 자리의 앞뒤 프레임.
+    more=true면 구간 끝 프레임과 나머지 튐 의심까지. refresh=true면 다시 검사한다.
+    zoom_at(초)과 zoom_region([x, y, w, h], 화면 비율 0~1)을 주면 그 부분만 확대한 이미지 하나를 준다."""
+    if zoom_at is not None:
+        data = await _call("POST", _path(scene, cut, f"/takes/{take}/zoom"), body={"at": zoom_at, "region": zoom_region or [0, 0, 1, 1]})
+        return [data["caption"], Image(path=data["path"])]
+    data = await _call("GET", _path(scene, cut, f"/takes/{take}/inspect"), params={"refresh": "true" if refresh else None})
+    check = data.get("check") or {}
+    images = [i for i in check.get("images") or [] if more or not i.get("extra")]
+    hidden = len(check.get("images") or []) - len(images)
+    summary = {
+        "take": f"{data['scene']} {data['cut']} {data['take']}",
+        "mode": data.get("mode"),
+        "resolution": data.get("resolution"),
+        "seconds": data.get("seconds"),
+        "video": data.get("video"),
+        "check": CHECK_WORD.get(check.get("verdict"), check.get("verdict")),
+        "issues": check.get("issues"),
+        "notes": check.get("notes"),
+        "hard_cuts": check.get("cuts"),
+        "segments": [
+            {
+                "time": f"{s['start']:.1f}~{s['end']:.1f}초",
+                "shots": "+".join(s.get("shots") or []),
+                "anchor": s.get("anchor_shot"),
+                "similarity": s.get("similarity"),
+            }
+            for s in check.get("segments") or []
+        ],
+        "conti": data.get("conti"),
+        "prompt_en": data.get("prompt_en"),
+        "memo": data.get("memo"),
+        "previous_review": data.get("review"),
+        "more_images": f"{hidden}장 더 (more=true)" if hidden else None,
+        "guide": INSPECT_GUIDE,
+    }
+    content: list[Any] = [_out(summary)]
+    for image in images:
+        content += [image["caption"], Image(path=image["path"])]
+    return content
+
+
+@mcp.tool(structured_output=False)
+async def review_take(
+    scene: str,
+    cut: int,
+    take: str,
+    pick: bool | None = None,
+    memo: str | None = None,
+    verdict: str = "",
+    notes: str = "",
+    revision: str = "",
+    author: str = "",
+) -> str:
+    """테이크를 채택(pick=true)하거나 채택을 풀고(pick=false), 작업자 메모(memo)를 남긴다.
+    한 컷에서 담은 샷이 겹치지 않는 테이크는 함께 채택된다(샷 A만 담은 T1과 샷 B만 담은 T2). 같은 샷을 담은 채택본이 있으면 바뀐다.
+    verdict(ok | check | problem)를 주면 검수 기록을 남긴다(메모와 따로 저장, 앱에 표시): notes에는 무엇이 몇 초에 왜 문제인지,
+    revision에는 다음 생성 때 쓸 수정 요청 초안, author에는 자신의 이름(claude 등). 채택은 작업자가 정하므로 사용자가 말할 때만 pick한다."""
     data = None
+    if verdict:
+        data = await _call("PUT", _path(scene, cut, f"/takes/{take}/review"), body={"verdict": verdict, "notes": notes, "revision": revision, "by": author})
     if memo is not None:
         data = await _call("PUT", _path(scene, cut, f"/takes/{take}/memo"), body={"text": memo})
     if pick is not None:
         data = await _call("PUT", _path(scene, cut, "/pick"), body={"take": take, "on": bool(pick)})
     if data is None:
-        raise ValueError("pick 또는 memo를 주세요.")
+        raise ValueError("pick, memo, verdict 중 하나를 주세요.")
     return _dump(_cut_view(data))
 
 

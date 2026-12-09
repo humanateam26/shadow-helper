@@ -594,6 +594,44 @@ async function openScenario() {
 // 컷 --------------------------------------------------------------------------
 const cutKey = () => `${state.route.scene}/${state.route.cut}`;
 const cutPath = (tail = '') => `/api/cuts/${enc(state.route.scene)}/${enc(state.route.cut)}${tail}`;
+// 테이크 검사(앱이 자동으로 하는 기계 검사)와 검수 기록(대화로 일을 시킨 에이전트가 남긴 판단) ---------------
+const CHECK = { pass: ['통과', 'idle'], warn: ['확인 필요', 'warn'], fail: ['불합격', 'fail'], error: ['검사 못 함', 'idle'] };
+const REVIEW = { ok: ['검수: 문제없음', 'idle'], check: ['검수: 확인 필요', 'warn'], problem: ['검수: 문제 있음', 'fail'] };
+function checkChip(t) {
+  // 띠에는 하나만: 검수 기록이 있으면 그것, 없으면 기계 검사(통과는 표시하지 않는다)
+  const [word, cls] = REVIEW[t.review?.verdict] || (t.check && t.check.verdict !== 'pass' ? CHECK[t.check.verdict] || [] : []);
+  return word ? `<span class="status ${cls}">${esc(word.replace('검수: ', ''))}</span>` : '';
+}
+function inspectHtml(t, ui) {
+  const ck = t.check, rv = t.review;
+  if (!ck && !rv) return '';
+  const parts = [];
+  if (rv) {
+    const [word, cls] = REVIEW[rv.verdict] || [rv.verdict, 'idle'];
+    parts.push(`<div class="stack tight"><div class="row tight"><span class="status ${cls}">${esc(word)}</span><span class="dim small">${esc(rv.by || '')}${rv.by ? ' · ' : ''}${fmtTime(rv.at)}</span></div>
+      ${rv.notes ? `<p class="small pre">${esc(rv.notes)}</p>` : ''}
+      ${rv.revision ? `<p class="request"><span class="tag">수정 요청 초안</span><span>${esc(rv.revision)}</span></p><div><button class="btn sm" data-act="use-revision">이 초안으로 수정 요청</button></div>` : ''}</div>`);
+  }
+  if (ck) {
+    const [word, cls] = CHECK[ck.verdict] || [ck.verdict, 'idle'];
+    const seek = (sec) => `<button type="button" class="linkish mono" data-act="seek" data-t="${sec}">${Number(sec).toFixed(1)}초</button>`;
+    const segs = (ck.segments || []).map((g) => `<li>${seek(g.start)}~${Number(g.end).toFixed(1)}초 ${g.shots?.length ? `샷 ${esc(g.shots.join('+'))}` : ''}${g.anchor_shot ? ` <span class="dim">· 앵커 ${esc(g.anchor_shot)}${g.similarity != null ? ` 유사도 ${Number(g.similarity).toFixed(2)}` : ''}</span>` : ''}</li>`).join('');
+    const pops = (ck.pops || []).map((p) => seek(p.at)).join(' ');
+    const imgs = (ck.images || []).filter((i) => i.url).map((i) => `<figure><a href="${esc(i.url)}" target="_blank" rel="noopener"><img src="${esc(i.url)}" alt="${esc(i.caption)}" loading="lazy"></a><figcaption class="small dim">${esc(i.caption)}</figcaption></figure>`).join('');
+    const open = (ui.diffOpen || {})[`check-${t.id}`];
+    parts.push(`<details class="more" data-diff="check-${t.id}"${open ? ' open' : ''}><summary><span class="chev" aria-hidden="true">${ICON.right}</span><span class="label">기계 검사</span><span class="status ${cls}">${esc(word)}</span><span class="dim">${(ck.issues || []).length ? `${ck.issues.length}건` : ''}</span></summary>
+      <div class="stack tight">
+        ${(ck.issues || []).length ? `<ul class="small">${ck.issues.map((i) => `<li>${esc(i)}</li>`).join('')}</ul>` : '<p class="small dim">걸린 것이 없습니다.</p>'}
+        ${(ck.notes || []).length ? `<ul class="small dim">${ck.notes.map((i) => `<li>${esc(i)}</li>`).join('')}</ul>` : ''}
+        ${segs ? `<p class="small label">구간 (하드컷 기준, 누르면 그 시각으로)</p><ul class="small">${segs}</ul>` : ''}
+        ${pops ? `<p class="small">튐 의심: ${pops}</p>` : ''}
+        ${imgs ? `<div class="checkimgs">${imgs}</div>` : ''}
+        <p class="small dim">표시만 합니다. 채택은 막지 않습니다. 2D는 일부러 멈추거나 장면이 바뀌기도 하니 영상으로 확인해 주세요.</p>
+      </div></details>`);
+  }
+  return `<div class="inspect stack tight">${parts.join('')}</div>`;
+}
+
 const cutUi = () => (state.ui[cutKey()] ||= { instruction: '', seconds: '', resolution: '', version: null, sel: null, editing: false, memo: null, baseTake: null });
 
 async function loadCut(first, route) {
@@ -879,7 +917,7 @@ function renderCut() {
     const comparing = ui.compare && t.status === 'done' && t.url;
     const strip = [...c.takes].reverse().map((x) => {
       const isPicked = c.picked.includes(x.id);
-      const chip = x.status === 'done' ? '' : `<span class="status ${x.status === 'failed' ? 'fail' : 'running'}">${TAKE_STATUS[x.status] || x.status}</span>`;
+      const chip = x.status === 'done' ? checkChip(x) : `<span class="status ${x.status === 'failed' ? 'fail' : 'running'}">${TAKE_STATUS[x.status] || x.status}</span>`;
       const media = x.status === 'done' && x.url ? `<video src="${esc(x.url)}#t=0.1" preload="metadata" muted playsinline tabindex="-1"></video>`
         : x.status === 'failed' ? '<span>실패</span>' : '<i class="spin"></i>';
       const { total } = takeCredits(x);
@@ -917,6 +955,7 @@ function renderCut() {
       ? `<div class="field"><label for="memo">메모</label><textarea id="memo" rows="2" data-input="memo">${esc(ui.memo)}</textarea><div class="row"><button class="btn sm primary" data-act="memo-save">저장</button><button class="btn sm" data-act="memo-cancel">취소</button></div></div>`
       : t.memo ? `<p class="small"><span class="label">메모</span> ${esc(t.memo)}</p>` : '';
     const sameAsDraft = c.drafts.find((d) => d.version === t.draft_version)?.prompt_en === t.prompt_en;
+    const inspect = t.status === 'done' ? inspectHtml(t, ui) : '';
     const detailOpen = (ui.diffOpen || {})[`detail-${t.id}`];
     const nextLink = picked && next ? `<a class="btn ghost" href="#/cut/${enc(c.scene)}/${next.cut}">다음 채택 전 컷 · ${esc(next.label)} ${ICON.right}</a>` : '';
     const canCompare = done.length > 1 && t.status === 'done' && t.url;
@@ -940,6 +979,7 @@ function renderCut() {
         </div>
       </div>
       ${finalHtml(t)}
+      ${inspect}
       ${memo}
       <div class="takestrip" role="group" aria-label="테이크 고르기">${strip}</div>
       ${t.instruction ? `<p class="request"><span class="tag">수정 요청</span><span>${esc(t.instruction)}</span></p>` : ''}
@@ -1355,6 +1395,19 @@ const actions = {
     loadSceneCuts();
   },
   'base-take': () => { const ui = cutUi(); ui.baseTake = ui.sel; renderCut(); document.getElementById('instruction')?.focus(); },
+  'use-revision': () => {
+    const ui = cutUi();
+    const t = state.data.cut.takes.find((x) => x.id === ui.sel);
+    ui.baseTake = ui.sel;
+    ui.instruction = t?.review?.revision || ui.instruction;
+    renderCut();
+    const box = document.getElementById('instruction');
+    box?.scrollIntoView({ block: 'center' }); box?.focus();
+  },
+  seek: (el) => {
+    const v = document.getElementById('take-video') || document.getElementById('cmp-a');
+    if (v) { v.pause(); v.currentTime = Number(el.dataset.t) + 0.01; v.scrollIntoView({ block: 'nearest' }); }
+  },
   'base-clear': () => { cutUi().baseTake = null; renderCut(); },
   'memo-start': () => { const ui = cutUi(); ui.memo = state.data.cut.takes.find((t) => t.id === ui.sel).memo || ''; renderCut(); document.getElementById('memo')?.focus(); },
   'memo-cancel': () => { cutUi().memo = null; renderCut(); },

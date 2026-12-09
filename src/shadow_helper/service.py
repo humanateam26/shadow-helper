@@ -18,7 +18,7 @@ from urllib.parse import quote
 
 import httpx
 
-from . import clis, d3d, media, mk, morphic, paths, ports, premiere, pricing, prompts, scenario, structure, team
+from . import clis, d3d, media, mk, morphic, paths, ports, premiere, pricing, prompts, scenario, structure, takecheck, team
 from .settings import EFFORTS, Settings
 from .store import RUNNING, Store, cut_label, cut_number, now_iso, summarize, take_credits
 
@@ -457,6 +457,8 @@ class Service:
         previous_prompt = ""
         for take in record["takes"]:
             take["url"] = self._file_url(scene, label, take["file"]) if take.get("file") else None
+            for image in (take.get("check") or {}).get("images") or []:
+                image["url"] = self._file_url(scene, label, image["file"])
             take["diff"] = prompts.diff(previous_prompt, take["prompt_en"]) if previous_prompt else []
             previous_prompt = take["prompt_en"]
         for take in record["takes"]:
@@ -1699,6 +1701,7 @@ class Service:
                             else None,
                         },
                     )
+                    await self._auto_check(scene, cut, take_id, activity)
                     return
                 if status in ("failed", "cancelled"):
                     raise morphic.MorphicError(state.get("error_message") or ("생성이 취소되었습니다." if status == "cancelled" else "Morphic에서 생성에 실패했습니다."))
@@ -1850,6 +1853,7 @@ class Service:
                     if charged and take.get("seconds"):
                         # 다음 완성부터는 실제 단가로 예상한다.
                         self.settings.update({"final_credits_per_second": round(charged / float(take["seconds"]), 6)})
+                    # 1080p 완성은 같은 영상을 다시 렌더링한 것이라 다시 검사하지 않는다. 드래프트 때의 검사·검수가 그대로 간다.
                     return
                 if status in ("failed", "cancelled"):
                     raise morphic.MorphicError(state.get("error_message") or ("완성이 취소되었습니다." if status == "cancelled" else "Morphic에서 1080p 완성에 실패했습니다."))
@@ -1948,6 +1952,134 @@ class Service:
             if take is None:
                 raise ServiceError(f"없는 테이크입니다: {take_id}", 404)
             take["memo"] = text.strip()
+
+        self.store.mutate(scene, cut, apply)
+        return self.cut(scene, cut)
+
+    # 테이크 검사, 검수 기록 ---------------------------------------------------
+    # 생성이 끝나면 기계 검사를 자동으로 돌려 테이크에 check로 남긴다. 판정이 아니라 표시용이다(채택을 막지 않는다).
+    # 대화로 일을 시킨 에이전트는 inspect_take로 그 결과와 검수용 이미지를 받아 눈으로 보고, 판단을 review로 남긴다.
+    # review는 작업자 메모(memo)와 따로 둔다.
+    REVIEW_VERDICTS = ("ok", "check", "problem")
+
+    async def _auto_check(self, scene: str, cut: int | str, take_id: str, activity: dict[str, Any]) -> None:
+        activity["stage"] = "자동 검사"
+        try:
+            await asyncio.to_thread(self.check_take, scene, cut, take_id)
+        except Exception as error:  # 검사가 안 돼도 생성 결과는 그대로 둔다
+            self._patch_take(scene, cut, take_id, {"check": {"verdict": "error", "issues": [f"자동 검사를 못 했습니다: {error}"], "at": now_iso()}})
+
+    def _check_inputs(self, record: dict[str, Any], take: dict[str, Any]) -> tuple[list[str], list[dict[str, Any]]]:
+        """(담은 샷 라벨 순서, 실제로 보낸 앵커 [{shot, file}] 샷 순서)."""
+        labels = [str(c.get("shot") or c.get("label")) for c in take.get("covers") or []]
+        if not labels:
+            labels = [s["label"] for s in record.get("shots") or [] if s.get("use") is not False]
+        inputs = {i["id"]: i for i in record["inputs"]}
+        anchors = []
+        for ref in take.get("refs") or []:
+            item = inputs.get(ref["input_id"])
+            if item and item["kind"] in prompts.ANCHOR_KINDS and item.get("file"):
+                anchors.append({"shot": item.get("shot"), "file": str(self.store.resolve(record["scene"], record["label"], item["file"]))})
+        order = {label: index for index, label in enumerate(labels)}
+        anchors.sort(key=lambda a: order.get(a["shot"], len(order)))
+        return labels, anchors
+
+    def check_take(self, scene: str, cut: int | str, take_id: str) -> dict[str, Any]:
+        """테이크 영상을 기계 검사하고 검수용 이미지를 takes/<id>_check/에 만든 뒤 테이크의 check에 남긴다."""
+        record = self.store.load(scene, cut)
+        take = next((t for t in record["takes"] if t["id"] == take_id), None)
+        if take is None:
+            raise ServiceError(f"없는 테이크입니다: {take_id}", 404)
+        if take["status"] != "done" or not take.get("file"):
+            raise ServiceError(f"{take_id}는 아직 영상이 없습니다.", 409)
+        video = self.store.resolve(scene, cut, take["file"])
+        folder = f"takes/{take_id}_check"
+        out_dir = self.store.resolve(scene, cut, folder)
+        if out_dir.is_dir():
+            shutil.rmtree(out_dir, ignore_errors=True)
+        labels, anchors = self._check_inputs(record, take)
+        try:
+            result = takecheck.check(
+                video, covers=labels, anchors=anchors, seconds=take.get("seconds"), length=(media.info(video) or {}).get("duration"), out_dir=out_dir
+            )
+        except takecheck.CheckError as error:
+            raise ServiceError(str(error), 409) from error
+        result["images"] = [{**image, "file": f"{folder}/{Path(image['file']).name}"} for image in result["images"]]
+        result.update({"version": takecheck.VERSION, "file": take["file"], "at": now_iso()})
+        self._patch_take(scene, cut, take_id, {"check": result})
+        return result
+
+    def inspect_take(self, scene: str, cut: int | str, take_id: str, *, refresh: bool = False) -> dict[str, Any]:
+        """검수 재료: 기계 검사 결과(없거나 영상이 바뀌었으면 새로 검사), 검수용 이미지의 경로, 프롬프트, 담은 샷의 콘티."""
+        record = self.store.load(scene, cut)
+        take = next((t for t in record["takes"] if t["id"] == take_id), None)
+        if take is None:
+            raise ServiceError(f"없는 테이크입니다: {take_id}", 404)
+        check = take.get("check") or {}
+        # 1080p 완성본은 드래프트(480p)와 같은 영상이므로 드래프트 때 검사한 결과를 그대로 쓴다.
+        checked = check.get("file") in {take.get("file"), take.get("draft_file")}
+        if refresh or not checked or check.get("version") != takecheck.VERSION:
+            check = self.check_take(scene, cut, take_id)
+        images = [{**image, "path": str(self.store.resolve(scene, cut, image["file"]))} for image in check.get("images") or []]
+        shots = {s["label"]: s for s in record.get("shots") or []}
+        conti = []
+        for label in self._check_inputs(record, take)[0]:
+            shot = shots.get(label) or {}
+            parts = [f"{name}: {shot[key]}" for key, name in prompts.CONTI_FIELDS if shot.get(key)]
+            if shot.get("note"):
+                parts.append(f"작업자 메모: {shot['note']}")
+            summary = shot.get("summary") or {}
+            if summary.get("target_summary"):
+                parts.append(f"내용: {summary['target_summary']}")
+            conti.append({"shot": label, "seconds": shot.get("runtime_seconds"), "notes": " / ".join(parts)})
+        return {
+            "scene": record["scene"],
+            "cut": record["label"],
+            "take": take_id,
+            "mode": take.get("mode"),
+            "resolution": take.get("resolution"),
+            "seconds": take.get("seconds"),
+            "video": str(self.store.resolve(scene, cut, take["file"])),
+            "check": {**{k: v for k, v in check.items() if k != "images"}, "images": images},
+            "prompt_en": take.get("prompt_en", ""),
+            "prompt_ko": take.get("prompt_ko", ""),
+            "refs": take.get("refs") or [],
+            "conti": conti,
+            "memo": take.get("memo", ""),
+            "review": take.get("review"),
+        }
+
+    def take_zoom(self, scene: str, cut: int | str, take_id: str, at: float, region: list[float]) -> dict[str, Any]:
+        """at초 프레임의 일부(x, y, w, h: 화면 비율)를 단순 확대한 이미지."""
+        record = self.store.load(scene, cut)
+        take = next((t for t in record["takes"] if t["id"] == take_id), None)
+        if take is None or not take.get("file"):
+            raise ServiceError(f"영상이 있는 테이크가 아닙니다: {take_id}", 404)
+        if len(region) != 4:
+            raise ServiceError("region은 [x, y, w, h] (화면 비율 0~1)로 주세요.", 422)
+        name = f"takes/{take_id}_check/zoom_{float(at):.2f}_" + "_".join(f"{float(v):.2f}" for v in region) + ".jpg"
+        try:
+            made = takecheck.zoom(self.store.resolve(scene, cut, take["file"]), float(at), tuple(region), self.store.resolve(scene, cut, name))
+        except takecheck.CheckError as error:
+            raise ServiceError(str(error), 409) from error
+        if not made:
+            raise ServiceError("그 시각의 프레임을 꺼내지 못했습니다.", 409)
+        return {"path": str(made), "file": name, "caption": f"{take_id} {float(at):.2f}초, 영역 {region} 확대 (단순 확대)"}
+
+    def review(self, scene: str, cut: int | str, take_id: str, *, verdict: str, notes: str = "", revision: str = "", by: str = "") -> dict[str, Any]:
+        """검수 판단을 테이크에 남긴다. verdict: ok(문제없음)·check(사람이 볼 것)·problem(문제 있음). 빈 verdict면 지운다."""
+        verdict = (verdict or "").strip()
+        if verdict and verdict not in self.REVIEW_VERDICTS:
+            raise ServiceError(f"verdict는 {', '.join(self.REVIEW_VERDICTS)} 중 하나입니다.", 422)
+
+        def apply(data: dict[str, Any]) -> None:
+            take = next((t for t in data["takes"] if t["id"] == take_id), None)
+            if take is None:
+                raise ServiceError(f"없는 테이크입니다: {take_id}", 404)
+            if not verdict:
+                take.pop("review", None)
+                return
+            take["review"] = {"verdict": verdict, "notes": notes.strip(), "revision": revision.strip(), "by": by.strip(), "at": now_iso()}
 
         self.store.mutate(scene, cut, apply)
         return self.cut(scene, cut)

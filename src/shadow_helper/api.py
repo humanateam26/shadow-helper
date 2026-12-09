@@ -97,6 +97,30 @@ class ExportBody(BaseModel):
     package: bool = False
 
 
+class RevalidatedStatic(StaticFiles):
+    """화면 파일(app.js, styles.css)을 쓸 때마다 바뀌었는지 묻게 한다(바뀌지 않았으면 304라 가볍다).
+
+    캐시 지시가 없으면 브라우저가 옛 파일을 한동안 그대로 써서, 업데이트 뒤 새 app.js에 옛 styles.css가 붙기도 했다(2026-12-09).
+    """
+
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
+class ZoomBody(BaseModel):
+    at: float
+    region: list[float]  # x, y, w, h (화면 비율 0~1)
+
+
+class ReviewBody(BaseModel):
+    verdict: str = ""  # ok · check · problem, 빈 값이면 지움
+    notes: str = ""
+    revision: str = ""  # 수정 요청 초안(다음 생성 때 save_draft의 instruction으로 쓸 글)
+    by: str = ""
+
+
 class PathBody(BaseModel):
     kind: str
     path: str
@@ -287,6 +311,18 @@ def create_app(service: Service) -> FastAPI:
     async def memo(scene: str, cut: str, take: str, body: dict[str, Any]):
         return service.memo(scene, cut, take, str(body.get("text", "")))
 
+    @app.get("/api/cuts/{scene}/{cut}/takes/{take}/inspect")
+    async def inspect_take(scene: str, cut: str, take: str, refresh: bool = False):
+        return await asyncio.to_thread(service.inspect_take, scene, cut, take, refresh=refresh)
+
+    @app.post("/api/cuts/{scene}/{cut}/takes/{take}/zoom")
+    async def zoom_take(scene: str, cut: str, take: str, body: ZoomBody):
+        return await asyncio.to_thread(service.take_zoom, scene, cut, take, body.at, body.region)
+
+    @app.put("/api/cuts/{scene}/{cut}/takes/{take}/review")
+    async def review_take(scene: str, cut: str, take: str, body: ReviewBody):
+        return service.review(scene, cut, take, **body.model_dump())
+
     @app.post("/api/cuts/{scene}/{cut}/open-folder")
     async def open_folder(scene: str, cut: str):
         folder = service.store.cut_dir(scene, cut)
@@ -375,7 +411,7 @@ def create_app(service: Service) -> FastAPI:
         return FileResponse(target)
 
     web = paths.web_dir()
-    app.mount("/static", StaticFiles(directory=web), name="static")
+    app.mount("/static", RevalidatedStatic(directory=web), name="static")
 
     @app.get("/", response_class=HTMLResponse)
     async def index():
