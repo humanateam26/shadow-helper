@@ -182,6 +182,7 @@ def _cut_view(data: dict[str, Any], *, prompts: bool = False) -> dict[str, Any]:
             "error": take.get("error"),
             "picked": take["id"] in (data.get("picked") or []),
             "covers": take.get("covers_text"),
+            **({"uses_only": take["used_text"]} if take.get("used_text") else {}),
             "check": _check_line(take.get("check")),
             "review": (take.get("review") or {}).get("verdict"),
         }
@@ -592,6 +593,7 @@ async def review_take(
     cut: int,
     take: str,
     pick: bool | None = None,
+    shots: list[str] | None = None,
     memo: str | None = None,
     verdict: str = "",
     notes: str = "",
@@ -599,7 +601,8 @@ async def review_take(
     author: str = "",
 ) -> str:
     """테이크를 채택(pick=true)하거나 채택을 풀고(pick=false), 작업자 메모(memo)를 남긴다.
-    한 컷에서 담은 샷이 겹치지 않는 테이크는 함께 채택된다(샷 A만 담은 T1과 샷 B만 담은 T2). 같은 샷을 담은 채택본이 있으면 바뀐다.
+    한 컷에서 쓰는 샷이 겹치지 않는 테이크는 함께 채택된다(샷 A만 담은 T1과 샷 B만 담은 T2). 같은 샷을 쓰는 채택본은 겹친 샷만 내주고
+    나머지 샷으로 남는다(T1(A~D) 채택 뒤 T2(A) 채택 → T1은 B~D만). shots로 이 테이크에서 쓸 샷을 정할 수 있다(내보낼 때 나머지는 잘라 냄).
     verdict(ok | check | problem)를 주면 검수 기록을 남긴다(메모와 따로 저장, 앱에 표시): notes에는 무엇이 몇 초에 왜 문제인지,
     revision에는 다음 생성 때 쓸 수정 요청 초안, author에는 자신의 이름(claude 등). 채택은 작업자가 정하므로 사용자가 말할 때만 pick한다."""
     data = None
@@ -608,7 +611,7 @@ async def review_take(
     if memo is not None:
         data = await _call("PUT", _path(scene, cut, f"/takes/{take}/memo"), body={"text": memo})
     if pick is not None:
-        data = await _call("PUT", _path(scene, cut, "/pick"), body={"take": take, "on": bool(pick)})
+        data = await _call("PUT", _path(scene, cut, "/pick"), body={"take": take, "on": bool(pick), **({"shots": shots} if shots else {})})
     if data is None:
         raise ValueError("pick, memo, verdict 중 하나를 주세요.")
     return _dump(_cut_view(data))

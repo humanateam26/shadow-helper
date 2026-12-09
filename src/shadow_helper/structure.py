@@ -9,6 +9,8 @@ master-keyframe의 컷·variation 구성은 출발점일 뿐이다. 작업자는
 - 샷(shot): 작업 단위 안의 순서 있는 목록. label은 단위 안에서 유일하다.
 - origin: 그 샷이 원래 속한 곳 {cut, label}. 다른 컷에서 가져온 샷은 origin.cut이 단위의 컷과 다르다.
 - covers: 테이크가 담은 샷 목록 [{shot, cut, label}]. 없으면(옛 기록) 단위 전체를 담은 것으로 본다.
+- used: 채택한 테이크에서 실제로 쓰는 샷(covers의 일부). 없으면 담은 샷을 모두 쓴다.
+  T1(A~D)을 채택한 뒤 A만 담은 T2를 채택하면 T1은 B~D만 쓰게 줄어든다. 내보낼 때 T1의 A 부분은 시퀀스에서 잘라 낸다.
 """
 
 from __future__ import annotations
@@ -82,21 +84,42 @@ def own_keys(data: dict[str, Any]) -> set[Key]:
     return {origin_of(data, s) for s in data["shots"] if is_own(data, s)}
 
 
+def cover_key(cover: dict[str, Any]) -> Key:
+    return int(cover["cut"]), str(cover["label"])
+
+
 def take_keys(data: dict[str, Any], take: dict[str, Any]) -> frozenset[Key] | None:
     """테이크가 담은 샷. None이면 단위 전체(샷 정보가 없는 옛 테이크)."""
     covers = take.get("covers")
     if not covers:
         return None
-    return frozenset((int(c["cut"]), str(c["label"])) for c in covers)
+    return frozenset(cover_key(c) for c in covers)
 
 
-def is_whole(data: dict[str, Any], take: dict[str, Any]) -> bool:
-    keys = take_keys(data, take)
+def used_covers(take: dict[str, Any]) -> list[dict[str, Any]]:
+    """테이크에서 쓰는 샷. 채택할 때 일부만 쓰기로 했으면 그 샷들, 아니면 담은 샷 전부."""
+    return take.get("used") or take.get("covers") or []
+
+
+def used_keys(data: dict[str, Any], take: dict[str, Any]) -> frozenset[Key] | None:
+    if take.get("used"):
+        return frozenset(cover_key(c) for c in take["used"])
+    return take_keys(data, take)
+
+
+def is_partial(take: dict[str, Any]) -> bool:
+    """담은 샷 가운데 일부만 쓰는가."""
+    return bool(take.get("used")) and len(take["used"]) < len(take.get("covers") or [])
+
+
+def is_whole(data: dict[str, Any], take: dict[str, Any], *, used: bool = False) -> bool:
+    keys = used_keys(data, take) if used else take_keys(data, take)
     return keys is None or keys == own_keys(data)
 
 
 def overlaps(data: dict[str, Any], a: dict[str, Any], b: dict[str, Any]) -> bool:
-    ka, kb = take_keys(data, a), take_keys(data, b)
+    """두 테이크가 쓰는 샷이 겹치는가(채택 전 테이크는 담은 샷 전부를 쓴다)."""
+    ka, kb = used_keys(data, a), used_keys(data, b)
     if ka is None or kb is None:
         return True
     return bool(ka & kb)
@@ -106,9 +129,9 @@ def same_cover(data: dict[str, Any], a: dict[str, Any], b: dict[str, Any]) -> bo
     return take_keys(data, a) == take_keys(data, b)
 
 
-def _groups(data: dict[str, Any], take: dict[str, Any]) -> list[tuple[int, list[str]]]:
+def _groups(data: dict[str, Any], take: dict[str, Any], used: bool = False) -> list[tuple[int, list[str]]]:
     groups: list[tuple[int, list[str]]] = []
-    for cover in take.get("covers") or []:
+    for cover in (used_covers(take) if used else take.get("covers") or []):
         cut = int(cover["cut"])
         if groups and groups[-1][0] == cut:
             groups[-1][1].append(str(cover["label"]))
@@ -117,28 +140,28 @@ def _groups(data: dict[str, Any], take: dict[str, Any]) -> list[tuple[int, list[
     return groups
 
 
-def covers_text(data: dict[str, Any], take: dict[str, Any]) -> str:
-    """화면에 보여 줄 이름. 단위 전체면 'C03', 아니면 'C01 C + C02 A'."""
-    if is_whole(data, take):
+def covers_text(data: dict[str, Any], take: dict[str, Any], *, used: bool = False) -> str:
+    """화면에 보여 줄 이름. 단위 전체면 'C03', 아니면 'C01 C + C02 A'. used면 담은 샷 대신 쓰는 샷으로."""
+    if is_whole(data, take, used=used):
         return data["label"]
-    return " + ".join(f"{cut_code(cut)} {'·'.join(labels)}" for cut, labels in _groups(data, take))
+    return " + ".join(f"{cut_code(cut)} {'·'.join(labels)}" for cut, labels in _groups(data, take, used))
 
 
 def export_stem(data: dict[str, Any], take: dict[str, Any]) -> str:
-    """내보내는 파일 이름의 컷 부분. 이름순으로 놓으면 컷 순서가 된다: C01AB, C01C-C02A, C02BC."""
-    if is_whole(data, take):
+    """내보내는 파일 이름의 컷 부분(쓰는 샷 기준). 이름순으로 놓으면 컷 순서가 된다: C01AB, C01C-C02A, C02BC."""
+    if is_whole(data, take, used=True):
         return data["label"]
     parts = []
-    for cut, labels in _groups(data, take):
+    for cut, labels in _groups(data, take, True):
         clean = [_NAME.sub("", label) or "x" for label in labels]
         parts.append(cut_code(cut) + ("".join(clean) if all(len(c) <= 2 for c in clean) else "_" + "_".join(clean)))
     return "-".join(parts)
 
 
 def first_position(data: dict[str, Any], take: dict[str, Any]) -> int:
-    """이어 볼 때의 순서: 담은 샷 가운데 가장 앞선 샷의 자리."""
+    """이어 볼 때의 순서: 쓰는 샷 가운데 가장 앞선 샷의 자리."""
     position = {s["label"]: index for index, s in enumerate(data["shots"])}
-    spots = [position[c["shot"]] for c in take.get("covers") or [] if c.get("shot") in position]
+    spots = [position[c["shot"]] for c in used_covers(take) if c.get("shot") in position]
     return min(spots) if spots else 0
 
 
@@ -179,7 +202,7 @@ def scene_coverage(records: list[dict[str, Any]]) -> tuple[dict[Key, list[str]],
         for take in data["takes"]:
             if take["id"] not in data["picked"] or take["status"] != "done":
                 continue
-            keys = take_keys(data, take)
+            keys = used_keys(data, take)
             if keys is None:
                 keys = frozenset(own_keys(data))
                 if not keys:

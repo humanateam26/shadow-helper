@@ -464,6 +464,7 @@ class Service:
         for take in record["takes"]:
             take["picked"] = take["id"] in record["picked"]
             take["covers_text"] = structure.covers_text(record, take)
+            take["used_text"] = structure.covers_text(record, take, used=True) if structure.is_partial(take) else None
             # 드래프트 테이크: 1080p로 완성할 수 있는지와 남은 날
             take["final_days_left"] = None
             if take.get("draft") and take.get("final_expires_at"):
@@ -1911,39 +1912,68 @@ class Service:
         return resumed
 
     # 채택, 메모 --------------------------------------------------------------
-    def pick(self, scene: str, cut: int | str, take_id: str | None, on: bool = True) -> dict[str, Any]:
-        """테이크를 채택하거나(on) 채택을 푼다. 한 작업 단위에서 담은 샷이 겹치지 않는 테이크는 함께 채택할 수 있다.
+    def pick(self, scene: str, cut: int | str, take_id: str | None, on: bool = True, shots: list[str] | None = None) -> dict[str, Any]:
+        """테이크를 채택하거나(on) 채택을 푼다. 한 작업 단위에서 쓰는 샷이 겹치지 않는 테이크는 함께 채택할 수 있다.
 
-        같은 샷을 담은 테이크가 이미 채택돼 있으면 그 채택을 풀고 바꾼다. take_id가 None이면 모두 푼다.
+        shots를 주면 그 테이크에서 그 샷들만 쓴다(담은 샷 라벨). 이미 채택된 테이크에 주면 쓰는 샷만 바꾼다.
+        새로 채택한 테이크와 쓰는 샷이 겹치는 채택본은 겹친 샷만 내준다: T1(A~D) 채택 뒤 T2(A)를 채택하면 T1은 B~D만 쓴다.
+        내줄 샷밖에 없으면 그 채택은 풀린다. 샷 정보가 없는 옛 테이크는 통째로 바뀐다. take_id가 None이면 모두 푼다.
         """
         replaced: list[str] = []
+        trimmed: list[str] = []
 
         def apply(data: dict[str, Any]) -> None:
             if take_id is None:
                 data["picked"] = []
+                for t in data["takes"]:
+                    t.pop("used", None)
                 return
             take = next((t for t in data["takes"] if t["id"] == take_id), None)
             if take is None:
                 raise ServiceError(f"없는 테이크입니다: {take_id}", 404)
             if not on:
                 data["picked"] = [p for p in data["picked"] if p != take_id]
+                take.pop("used", None)
                 return
             if take["status"] != "done":
                 raise ServiceError("완료된 테이크만 채택할 수 있습니다.", 409)
+            covers = take.get("covers") or []
+            if shots is not None:
+                wanted = {str(x) for x in shots}
+                chosen = [c for c in covers if str(c.get("shot") or c["label"]) in wanted]
+                if not covers:
+                    raise ServiceError("이 테이크는 담은 샷 기록이 없어 일부만 채택할 수 없습니다.", 409)
+                if not chosen:
+                    raise ServiceError("쓸 샷을 하나 이상 골라 주세요.", 409)
+                if len(chosen) < len(covers):
+                    take["used"] = chosen
+                else:
+                    take.pop("used", None)
+            elif take_id not in data["picked"]:
+                take.pop("used", None)
+            mine = structure.used_keys(data, take)
             keep = []
             for other_id in data["picked"]:
                 other = next((t for t in data["takes"] if t["id"] == other_id), None)
                 if other is None or other_id == take_id:
                     continue
-                if structure.overlaps(data, take, other):
-                    replaced.append(other_id)
-                else:
+                if not structure.overlaps(data, take, other):
                     keep.append(other_id)
+                    continue
+                rest = [c for c in structure.used_covers(other) if mine is not None and structure.cover_key(c) not in mine]
+                if structure.take_keys(data, other) is None or not rest:
+                    other.pop("used", None)
+                    replaced.append(other_id)
+                    continue
+                other["used"] = rest
+                trimmed.append(other_id)
+                keep.append(other_id)
             data["picked"] = keep + [take_id]
 
         self.store.mutate(scene, cut, apply)
         result = self.cut(scene, cut)
         result["pick_replaced"] = replaced
+        result["pick_trimmed"] = trimmed
         return result
 
     def memo(self, scene: str, cut: int | str, take_id: str, text: str) -> dict[str, Any]:
@@ -2117,16 +2147,24 @@ class Service:
                         "resolution": t.get("resolution"),
                         "memo": t.get("memo") or "",
                         "picked": t["id"] in record["picked"],
+                        "range": None,
                     }
-                    for t in done
+                    for t in (done if not structure.is_partial(take) else [take])
                     if structure.same_cover(record, t, take)
                 ]
-                total += float(next(t for t in takes if t["id"] == take["id"])["seconds"] or 0)
+                shown = next(t for t in takes if t["id"] == take["id"])
+                if structure.is_partial(take):
+                    # 일부만 쓰는 테이크는 쓰는 부분만 재생한다(떨어진 구간이 여럿이면 처음부터 끝까지).
+                    ranges = self._used_ranges(record, take)
+                    if ranges:
+                        shown["range"] = [ranges[0][0], ranges[-1][1]]
+                        shown["seconds"] = round(ranges[-1][1] - ranges[0][0], 2)
+                total += float(shown["seconds"] or 0)
                 segments.append(
                     {
                         **base,
                         "key": f"{label}:{structure.export_stem(record, take)}",
-                        "name": structure.covers_text(record, take),
+                        "name": structure.covers_text(record, take, used=True),
                         "picked": take["id"] in record["picked"],
                         "take": take["id"],
                         "takes": takes,
@@ -2176,15 +2214,20 @@ class Service:
                 name = f"{prefix}_{structure.export_stem(record, take)}{source.suffix.lower()}"
                 if any(item["name"] == name for item in files):
                     name = f"{prefix}_{structure.export_stem(record, take)}_{take['id']}{source.suffix.lower()}"
+                partial = structure.is_partial(take)
                 sources.append(source)
                 takes.append(take)
                 files.append(
                     {
                         "cut": record["label"],
-                        "covers": structure.covers_text(record, take),
+                        "covers": structure.covers_text(record, take, used=True),
                         "take": take["id"],
                         "picked": take["id"] in record["picked"],
                         "name": name,
+                        # 일부만 쓰는 테이크: 파일은 통째로 두고, 쓰는 구간(초)을 시퀀스와 합본에서 잘라 쓴다.
+                        "partial": partial,
+                        "unused": [str(c.get("shot") or c["label"]) for c in take.get("covers") or [] if c not in structure.used_covers(take)] if partial else [],
+                        "ranges": self._used_ranges(record, take) if partial else None,
                     }
                 )
         if not files:
@@ -2228,7 +2271,11 @@ class Service:
         joined_file = folder / joined_name
         if joined:
             try:
-                media.join([Path(item["path"]) for item in files], joined_file)
+                parts: list[Any] = []
+                for item in files:
+                    path = Path(item["path"])
+                    parts += [(path, start, end) for start, end in item["ranges"]] if item["ranges"] else [path]
+                media.join(parts, joined_file)
                 result["joined"] = str(joined_file)
             except media.JoinError as error:
                 result["join_error"] = str(error)
@@ -2238,24 +2285,24 @@ class Service:
             removed.append(joined_file.name)
         manifest.write_text(json.dumps({"files": sorted(wanted)}, ensure_ascii=False), encoding="utf-8")
 
-        clips = [self._edit_clip(item, take, Path(item["path"])) for item, take in zip(files, takes)]
+        pieces = [(item, clip) for item, take in zip(files, takes) for clip in self._edit_clips(item, take, Path(item["path"]))]
         sequence_name = f"{scene} 채택본"
         xml_file = folder / f"{prefix}.xml"
         xml_file.write_text(
-            premiere.sequence_xml(sequence_name, [{**clip, "url": premiere.path_url(Path(item["path"]))} for clip, item in zip(clips, files)]),
+            premiere.sequence_xml(sequence_name, [{**clip, "url": premiere.path_url(Path(item["path"]))} for item, clip in pieces]),
             encoding="utf-8",
         )
         result["xml"] = str(xml_file)
 
         lines = [f"{scene} 내보내기 {now_iso()}", ""]
-        lines += [f"{item['name']}\t{item['covers']}\t{item['take']}\t{'채택' if item['picked'] else '채택 전(최신 테이크)'}" for item in files]
+        lines += [f"{item['name']}\t{item['covers']}\t{item['take']}\t{'채택' if item['picked'] else '채택 전(최신 테이크)'}{self._partial_note(item)}" for item in files]
         if skipped:
             lines += ["", "빠진 컷: " + ", ".join(skipped)]
         (folder / f"{prefix}_목록.txt").write_text("\n".join(lines + ["", f"프리미어: 파일 > 가져오기로 {xml_file.name}을 열면 컷 순서대로 놓인 시퀀스가 생깁니다."]) + "\n", encoding="utf-8")
 
         package_file = folder / package_name
         if package:
-            self._write_package(package_file, prefix, sequence_name, files, clips, joined_file if result["joined"] else None, lines)
+            self._write_package(package_file, prefix, sequence_name, files, pieces, joined_file if result["joined"] else None, lines)
             result["package"] = str(package_file)
         elif package_file.exists():
             # 구성이 바뀌었을 수 있으니 예전에 묶은 zip을 남겨 두지 않는다.
@@ -2264,20 +2311,69 @@ class Service:
         return result
 
     @staticmethod
-    def _edit_clip(item: dict[str, Any], take: dict[str, Any], path: Path) -> dict[str, Any]:
-        """시퀀스 XML에 넣을 클립 정보. ffprobe가 없으면 테이크 기록의 값을 쓴다."""
+    def _partial_note(item: dict[str, Any]) -> str:
+        if not item.get("partial"):
+            return ""
+        if item.get("ranges"):
+            spans = ", ".join(f"{a:.2f}~{b:.2f}초" for a, b in item["ranges"])
+            return f"\t{'·'.join(item['unused'])} 빼고 씀 (시퀀스·합본에서 {spans}만 사용)"
+        return f"\t{'·'.join(item['unused'])} 빼고 씀 — 샷 경계를 찾지 못해 통째로 넣었습니다. 쓰지 않는 부분은 직접 잘라 주세요"
+
+    def _used_ranges(self, record: dict[str, Any], take: dict[str, Any]) -> list[tuple[float, float]] | None:
+        """일부만 쓰는 테이크에서 쓰는 부분의 시간 구간(초). 기계 검사가 찾은 하드컷 구간으로 정한다.
+
+        검사가 없거나 예전 기준이면 지금 검사한다. 구간과 앵커의 짝을 추정했거나(하드컷 수가 앵커와 다름),
+        쓰는 샷과 안 쓰는 샷이 하드컷 없이 한 구간에 섞여 있으면 정할 수 없어 None.
+        """
+        check = take.get("check") or {}
+        if check.get("version") != takecheck.VERSION or check.get("file") not in {take.get("file"), take.get("draft_file")}:
+            try:
+                check = self.check_take(record["scene"], record["label"], take["id"])
+            except ServiceError:
+                return None
+        segments = check.get("segments") or []
+        if not segments or any(seg.get("guessed") for seg in segments):
+            return None
+        used = {str(c.get("shot") or c["label"]) for c in structure.used_covers(take)}
+        ranges: list[tuple[float, float]] = []
+        for seg in segments:
+            names = {str(x) for x in seg.get("shots") or []}
+            if names and names <= used:
+                if ranges and abs(ranges[-1][1] - float(seg["start"])) < 0.01:
+                    ranges[-1] = (ranges[-1][0], float(seg["end"]))
+                else:
+                    ranges.append((float(seg["start"]), float(seg["end"])))
+            elif names & used:
+                return None
+        return ranges or None
+
+    @staticmethod
+    def _edit_clips(item: dict[str, Any], take: dict[str, Any], path: Path) -> list[dict[str, Any]]:
+        """시퀀스 XML에 넣을 클립. 일부만 쓰는 테이크는 쓰는 구간마다 한 조각(같은 파일의 시작·끝 지점). ffprobe가 없으면 테이크 기록의 값을 쓴다."""
         meta = {**(take.get("meta") or {}), **media.info(path)}
         memo = (take.get("memo") or "").strip()
-        return {
+        length = float(meta.get("duration") or take.get("seconds") or 0)
+        base = {
             "name": path.stem,
             "file_name": path.name,
-            "duration": meta.get("duration") or take.get("seconds") or 0,
+            "duration": length,
+            "file_duration": length,
             "width": meta.get("width"),
             "height": meta.get("height"),
             "fps": meta.get("fps"),
             "audio": media.has_audio(path),
-            "marker": (f"{item['covers']} {take['id']}", memo or ("채택" if item["picked"] else "채택 전(최신 테이크)")),
         }
+        state = "채택" if item["picked"] else "채택 전(최신 테이크)"
+        title = f"{item['covers']} {take['id']}"
+        if not item.get("partial"):
+            return [{**base, "marker": (title, memo or state)}]
+        unused = "·".join(item["unused"])
+        if not item.get("ranges"):
+            return [{**base, "marker": (title, f"{unused} 부분은 다른 테이크를 씁니다. 샷 경계를 찾지 못해 통째로 넣었으니 직접 잘라 주세요." + (f" {memo}" if memo else ""))}]
+        return [
+            {**base, "in": start, "duration": end - start, "marker": (title, memo or f"{take['id']}에서 {unused} 빼고 씀")}
+            for start, end in item["ranges"]
+        ]
 
     @staticmethod
     def _write_package(
@@ -2285,7 +2381,7 @@ class Service:
         prefix: str,
         sequence_name: str,
         files: list[dict[str, Any]],
-        clips: list[dict[str, Any]],
+        pieces: list[tuple[dict[str, Any], dict[str, Any]]],
         joined_file: Path | None,
         lines: list[str],
     ) -> None:
@@ -2293,7 +2389,7 @@ class Service:
 
         zip 안의 이름은 영문·숫자만 쓴다(압축 프로그램에 따라 한글 이름이 깨질 수 있어서).
         """
-        xml = premiere.sequence_xml(sequence_name, [{**clip, "url": premiere.relative_url(f"clips/{item['name']}")} for clip, item in zip(clips, files)])
+        xml = premiere.sequence_xml(sequence_name, [{**clip, "url": premiere.relative_url(f"clips/{item['name']}")} for item, clip in pieces])
         guide = [
             "",
             "프리미어에서 여는 법",

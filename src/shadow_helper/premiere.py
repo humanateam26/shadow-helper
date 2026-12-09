@@ -1,6 +1,7 @@
 """프리미어 프로에서 '파일 > 가져오기'로 여는 시퀀스 XML (Final Cut Pro 7 XML, xmeml v4).
 
-클립을 주어진 순서대로 빈틈없이 이어 놓은 시퀀스 하나를 만든다. 자르기·전환은 넣지 않는다.
+클립을 주어진 순서대로 빈틈없이 이어 놓은 시퀀스 하나를 만든다. 전환은 넣지 않는다.
+한 테이크에서 일부 샷만 쓰면 그 클립은 원본 파일의 시작·끝 지점(in/out)으로 잘라 놓는다. 파일은 통째로 두므로 편집자가 다시 늘릴 수 있다.
 영상 위치(pathurl)는 둘 중 하나로 적는다.
 - path_url: 이 PC의 전체 경로. 이 PC에서 열 때 바로 연결된다.
 - relative_url: XML 파일 기준 경로(clips/S17_C01.mp4). 편집자용 zip에 넣는 XML에 쓴다.
@@ -71,23 +72,25 @@ def _file(parent: ET.Element, file_id: str, clip: dict[str, Any], frames: int, f
         _text(audio, "channelcount", 2)
 
 
-def _clipitem(track: ET.Element, item_id: str, clip: dict[str, Any], start: int, frames: int, fps: float) -> ET.Element:
+def _clipitem(track: ET.Element, item_id: str, clip: dict[str, Any], start: int, frames: int, fps: float, source_in: int = 0, source_frames: int | None = None) -> ET.Element:
     item = ET.SubElement(track, "clipitem", id=item_id)
     _text(item, "name", clip["name"])
     _text(item, "enabled", "TRUE")
-    _text(item, "duration", frames)
+    _text(item, "duration", source_frames or frames)  # 원본 파일 전체 길이
     _rate(item, fps)
     _text(item, "start", start)
     _text(item, "end", start + frames)
-    _text(item, "in", 0)
-    _text(item, "out", frames)
+    _text(item, "in", source_in)
+    _text(item, "out", source_in + frames)
     return item
 
 
 def sequence_xml(name: str, clips: list[dict[str, Any]]) -> str:
     """clips를 순서대로 이은 시퀀스의 XML 문자열.
 
-    clips: [{name, file_name, url, duration, width, height, fps, audio, marker: (이름, 설명) | None}]
+    clips: [{name, file_name, url, duration, width, height, fps, audio, marker: (이름, 설명) | None, in, file_duration}]
+    duration은 시퀀스에 놓을 길이(초). in(초)을 주면 원본 파일의 그 지점부터 쓰고, file_duration은 원본 파일 전체 길이다.
+    같은 파일(url)을 여러 조각으로 쓰면 파일 정의는 처음 한 번만 적고 나머지는 참조한다.
     marker는 클립 첫 프레임의 클립 마커와, 그 클립이 시작하는 자리의 시퀀스 마커로 함께 적는다.
     시퀀스 fps는 첫 클립을, 크기는 가장 큰 클립을 따른다(480p 드래프트가 섞여도 1080p 시퀀스가 되게).
     """
@@ -121,17 +124,24 @@ def sequence_xml(name: str, clips: list[dict[str, Any]]) -> str:
         audio_tracks = [ET.SubElement(audio, "track"), ET.SubElement(audio, "track")]
 
     start = 0
+    file_ids: dict[str, str] = {}
     for index, clip in enumerate(clips, 1):
         frames = max(1, round(float(clip.get("duration") or 0) * fps))
-        file_id = f"file-{index}"
+        source_in = round(float(clip.get("in") or 0) * fps)
+        source_frames = max(frames + source_in, round(float(clip.get("file_duration") or 0) * fps))
         group = [(f"clipitem-{index}", "video", 1)]
-        video_item = _clipitem(video_track, group[0][0], clip, start, frames, fps)
-        _file(video_item, file_id, clip, frames, fps)
+        video_item = _clipitem(video_track, group[0][0], clip, start, frames, fps, source_in, source_frames)
+        if clip["url"] in file_ids:
+            file_id = file_ids[clip["url"]]
+            ET.SubElement(video_item, "file", id=file_id)
+        else:
+            file_id = file_ids[clip["url"]] = f"file-{index}"
+            _file(video_item, file_id, clip, source_frames, fps)
         items = [video_item]
         if clip.get("audio"):
             for channel, track in enumerate(audio_tracks, 1):
                 item_id = f"clipitem-{index}-a{channel}"
-                item = _clipitem(track, item_id, clip, start, frames, fps)
+                item = _clipitem(track, item_id, clip, start, frames, fps, source_in, source_frames)
                 ET.SubElement(item, "file", id=file_id)  # 파일 정의는 영상 쪽에 한 번만 두고 참조한다.
                 source = ET.SubElement(item, "sourcetrack")
                 _text(source, "mediatype", "audio")
@@ -142,7 +152,7 @@ def sequence_xml(name: str, clips: list[dict[str, Any]]) -> str:
             # 같은 내용을 두 곳에 적는다. 클립 마커는 클립을 옮겨도 따라가고(프리미어),
             # 시퀀스 마커는 클립 마커를 가져오지 않는 프로그램에서도 보인다(다빈치 리졸브 21, 2026-12-09).
             title, comment = clip["marker"]
-            for parent, position in ((video_item, 0), (sequence, start)):
+            for parent, position in ((video_item, source_in), (sequence, start)):
                 marker = ET.SubElement(parent, "marker")
                 _text(marker, "name", title)
                 _text(marker, "comment", comment)

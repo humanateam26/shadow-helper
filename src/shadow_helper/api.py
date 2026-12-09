@@ -297,7 +297,8 @@ def create_app(service: Service) -> FastAPI:
 
     @app.put("/api/cuts/{scene}/{cut}/pick")
     async def pick(scene: str, cut: str, body: dict[str, Any]):
-        return service.pick(scene, cut, body.get("take"), bool(body.get("on", True)))
+        shots = body.get("shots")
+        return service.pick(scene, cut, body.get("take"), bool(body.get("on", True)), [str(x) for x in shots] if isinstance(shots, list) else None)
 
     @app.post("/api/cuts/{scene}/{cut}/shots/import")
     async def import_shot(scene: str, cut: str, body: ImportShotBody):

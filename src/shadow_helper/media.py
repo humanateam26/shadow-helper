@@ -155,8 +155,9 @@ def has_audio(path: Path) -> bool:
 def join_command(exe: str, clips: list[dict[str, Any]], dest: Path) -> list[str]:
     """여러 영상을 순서대로 한 파일로 잇는 ffmpeg 명령.
 
-    clips: [{path, width, height, fps, duration, audio}]. 테이크마다 해상도가 다를 수 있어 첫 영상의 크기에
+    clips: [{path, width, height, fps, duration, audio, start, end}]. 테이크마다 해상도가 다를 수 있어 첫 영상의 크기에
     맞춰 비율을 지키며 채우고(남는 곳은 검정), 소리가 없는 영상에는 같은 길이의 무음을 넣는다.
+    start·end(초)를 주면 그 구간만 쓴다(한 테이크에서 일부 샷만 쓸 때).
     """
     first = clips[0]
     width = int(first.get("width") or 1920) // 2 * 2
@@ -165,6 +166,8 @@ def join_command(exe: str, clips: list[dict[str, Any]], dest: Path) -> list[str]
     with_audio = any(c.get("audio") for c in clips)
     command = [exe, "-y", "-v", "error"]
     for clip in clips:
+        if clip.get("end") is not None:
+            command += ["-ss", f"{float(clip.get('start') or 0):.3f}", "-t", f"{float(clip['end']) - float(clip.get('start') or 0):.3f}"]
         command += ["-i", str(clip["path"])]
     parts, labels = [], []
     for index, clip in enumerate(clips):
@@ -177,7 +180,7 @@ def join_command(exe: str, clips: list[dict[str, Any]], dest: Path) -> list[str]
             if clip.get("audio"):
                 parts.append(f"[{index}:a]aresample=48000,aformat=channel_layouts=stereo[a{index}]")
             else:
-                length = float(clip.get("duration") or 0) or 1.0
+                length = (float(clip["end"]) - float(clip.get("start") or 0)) if clip.get("end") is not None else float(clip.get("duration") or 0) or 1.0
                 parts.append(f"anullsrc=r=48000:cl=stereo,atrim=duration={length:.3f}[a{index}]")
             labels.append(f"[a{index}]")
     parts.append(f"{''.join(labels)}concat=n={len(clips)}:v=1:a={1 if with_audio else 0}[v]" + ("[a]" if with_audio else ""))
@@ -188,14 +191,17 @@ def join_command(exe: str, clips: list[dict[str, Any]], dest: Path) -> list[str]
     return command
 
 
-def join(files: list[Path], dest: Path, *, timeout_s: float = 900.0) -> Path:
-    """영상들을 순서대로 이어 dest에 쓴다. ffmpeg가 없거나 실패하면 JoinError."""
+def join(files: list[Path | tuple[Path, float, float]], dest: Path, *, timeout_s: float = 900.0) -> Path:
+    """영상들을 순서대로 이어 dest에 쓴다. (경로, 시작초, 끝초)로 주면 그 구간만 쓴다. ffmpeg가 없거나 실패하면 JoinError."""
     exe = shutil.which("ffmpeg")
     if not exe:
         raise JoinError("ffmpeg가 없어 한 파일로 잇지 못했습니다. 컷별 파일은 그대로 내보냈습니다.")
     if not files:
         raise JoinError("이을 영상이 없습니다.")
-    clips = [{"path": path, **info(path), "audio": has_audio(path)} for path in files]
+    clips = []
+    for part in files:
+        path, start, end = (part if isinstance(part, tuple) else (part, None, None))
+        clips.append({"path": path, **info(path), "audio": has_audio(path), "start": start, "end": end})
     tmp = dest.with_name(dest.stem + ".part" + dest.suffix)
     try:
         done = subprocess.run(

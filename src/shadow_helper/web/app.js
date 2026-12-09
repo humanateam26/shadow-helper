@@ -406,9 +406,15 @@ async function loadReel(first, route) {
   const video = document.getElementById('reel-video');
   if (video && !video.dataset.bound) {
     video.dataset.bound = '1';
-    video.addEventListener('ended', () => {
+    const onEnd = () => {
       const next = reelItems().findIndex((c, i) => i > reelUi().index && c.shown);
       if (reelUi().auto && next >= 0) reelShow(next, true);
+    };
+    video.addEventListener('ended', onEnd);
+    // 일부 샷만 쓰는 테이크는 쓰는 부분의 끝에서 다음 컷으로 넘어간다.
+    video.addEventListener('timeupdate', () => {
+      const end = Number(video.dataset.end);
+      if (end && video.currentTime >= end && !video.paused) { video.pause(); onEnd(); }
     });
   }
   if (video && !video.getAttribute('src') && ui.index >= 0) reelShow(ui.index, false);
@@ -421,8 +427,11 @@ function reelShow(index, play) {
   ui.index = index;
   const video = document.getElementById('reel-video');
   if (video) {
-    if (video.getAttribute('src') !== item.shown.url) video.src = item.shown.url;
-    else video.currentTime = 0;
+    const [start, end] = item.shown.range || [0, 0];
+    video.dataset.end = end || '';
+    const seek = () => { video.currentTime = start; };
+    if (video.getAttribute('src') !== item.shown.url) { video.src = item.shown.url; if (start) video.addEventListener('loadedmetadata', seek, { once: true }); }
+    else seek();
     if (play) video.play().catch(() => {});
   }
   renderReel();
@@ -497,7 +506,7 @@ function renderReel() {
     if (!c.shown) return `<a class="frame gap" href="#/cut/${enc(scene)}/${c.cut}"><span class="thumb">${c.running ? '생성 중' : '영상 없음'}</span><span class="cap"><b class="mono">${esc(c.name)}</b><span class="dim">컷 열기</span></span></a>`;
     const seconds = c.shown.seconds ? `${Number(c.shown.seconds).toFixed(1)}초` : '';
     return `<button type="button" class="frame" data-act="reel-go" data-i="${i}" aria-pressed="${i === ui.index}" aria-label="${esc(c.name)} ${c.shown.id} 재생">
-      <span class="thumb"><video src="${esc(c.shown.url)}#t=0.1" preload="metadata" muted playsinline tabindex="-1"></video><span class="tag">${c.shown.id}</span>${c.shown.picked ? '<span class="tag picked">채택</span>' : ''}</span>
+      <span class="thumb"><video src="${esc(c.shown.url)}#t=${c.shown.range ? Number(c.shown.range[0]) + 0.1 : 0.1}" preload="metadata" muted playsinline tabindex="-1"></video><span class="tag">${c.shown.id}</span>${c.shown.picked ? '<span class="tag picked">채택</span>' : ''}</span>
       <span class="cap"><b class="mono">${esc(c.name)}</b><span class="dim">${seconds}</span></span></button>`;
   }).join('');
   put('reel-strip', `<div class="page"><div class="strip">${frames}</div></div>`);
@@ -602,6 +611,28 @@ function checkChip(t) {
   const [word, cls] = REVIEW[t.review?.verdict] || (t.check && t.check.verdict !== 'pass' ? CHECK[t.check.verdict] || [] : []);
   return word ? `<span class="status ${cls}">${esc(word.replace('검수: ', ''))}</span>` : '';
 }
+const coverName = (c) => String(c.shot || c.label);
+
+// 같은 샷을 담은 채택본은 겹친 샷만 내주고(줄어듦), 내줄 샷밖에 없으면 풀린다.
+function pickMessage(id, data) {
+  const parts = [`${id}을 채택했습니다`];
+  if (data.pick_trimmed?.length) {
+    const trimmed = data.pick_trimmed.map((x) => { const t = data.takes.find((y) => y.id === x); return `${x}는 ${t?.used_text || '남은 샷'}만`; });
+    parts.push(`겹친 샷은 이 테이크로 바꿔서 ${trimmed.join(', ')} 씁니다`);
+  }
+  if (data.pick_replaced?.length) parts.push(`같은 샷을 담은 ${data.pick_replaced.join(', ')}의 채택은 풀었습니다`);
+  return parts.join('. ');
+}
+
+// 채택한 테이크가 샷을 둘 이상 담았으면, 그중 어떤 샷을 쓸지 고른다.
+function usedShotsHtml(t, picked) {
+  const covers = t.covers || [];
+  if (!picked || covers.length < 2) return '';
+  const using = new Set((t.used || covers).map(coverName));
+  const chips = covers.map((cv) => { const name = coverName(cv); return `<button type="button" class="btn sm" data-act="use-shot" data-shot="${esc(name)}" aria-pressed="${using.has(name)}">${esc(name)}</button>`; }).join('');
+  return `<div class="row tight usedshots" role="group" aria-label="쓰는 샷"><span class="label">쓰는 샷</span>${chips}<span class="small dim">끈 샷은 내보낼 때 잘라 냅니다. 그 샷을 담은 다른 테이크를 채택하면 여기서 저절로 꺼집니다.</span></div>`;
+}
+
 function inspectHtml(t, ui) {
   const ck = t.check, rv = t.review;
   if (!ck && !rv) return '';
@@ -968,7 +999,7 @@ function renderCut() {
       <div id="take-stage" class="stack">${stage}</div>
       <div class="takebar">
         <div class="stack tight">
-          <div class="row tight"><b class="mono take-id">${t.id}</b>${picked ? '<span class="status picked">채택</span>' : ''}<span class="muted">${esc(t.covers_text)}</span></div>
+          <div class="row tight"><b class="mono take-id">${t.id}</b>${picked ? '<span class="status picked">채택</span>' : ''}<span class="muted">${esc(t.covers_text)}</span>${t.used_text ? `<span class="status partial" title="이 테이크에서 쓰는 샷">${esc(t.used_text)}만 씀</span>` : ''}</div>
           <p class="dim">${esc(t.model)} · ${t.mode} · ${t.resolution} · ${t.seconds}초 · ${creditText}${finalText} · 초안 v${t.draft_version}</p>
         </div>
         <div class="row tight">
@@ -978,6 +1009,7 @@ function renderCut() {
           ${nextLink}
         </div>
       </div>
+      ${usedShotsHtml(t, picked)}
       ${finalHtml(t)}
       ${inspect}
       ${memo}
@@ -1389,8 +1421,22 @@ const actions = {
     const on = !c.picked.includes(ui.sel);
     const data = await run(() => api('PUT', cutPath('/pick'), { take: ui.sel, on }));
     if (!data) return;
-    // 같은 샷을 담은 채택본이 있었으면 그쪽이 풀린다. 샷이 겹치지 않는 테이크는 함께 채택된다.
-    toast(!on ? '채택을 풀었습니다' : data.pick_replaced.length ? `${ui.sel}을 채택했습니다. 같은 샷을 담은 ${data.pick_replaced.join(', ')}의 채택은 풀었습니다` : `${ui.sel}을 채택했습니다`);
+    toast(!on ? '채택을 풀었습니다' : pickMessage(ui.sel, data));
+    applyCut(data);
+    loadSceneCuts();
+  },
+  'use-shot': async (el) => {
+    // 채택한 테이크에서 쓸 샷을 켜고 끈다. 끈 샷은 내보낼 때 시퀀스·합본에서 잘라 낸다.
+    const c = state.data.cut;
+    const ui = cutUi();
+    const t = c.takes.find((x) => x.id === ui.sel);
+    const using = new Set((t.used || t.covers || []).map(coverName));
+    if (using.has(el.dataset.shot)) using.delete(el.dataset.shot); else using.add(el.dataset.shot);
+    if (!using.size) { toast('쓸 샷을 하나 이상 남겨 주세요. 다 빼려면 채택을 풀어 주세요.', true); return; }
+    const shots = (t.covers || []).map(coverName).filter((x) => using.has(x));
+    const data = await run(() => api('PUT', cutPath('/pick'), { take: t.id, on: true, shots }));
+    if (!data) return;
+    toast(pickMessage(t.id, data));
     applyCut(data);
     loadSceneCuts();
   },

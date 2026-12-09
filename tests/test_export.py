@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from shadow_helper import fakes, media
+from shadow_helper import fakes, media, structure
 from shadow_helper.api import create_app
 from shadow_helper.service import ServiceError
 
@@ -251,3 +251,117 @@ def test_package_over_the_local_api(scene):
     with TestClient(create_app(scene)) as client:
         exported = client.post("/api/scenes/S17/export", json={"package": True}).json()
         assert exported["package"].endswith("S17_편집용.zip") and exported["xml"].endswith("S17.xml")
+
+
+# 한 테이크에서 일부 샷만 쓰기 --------------------------------------------------------
+def _shots(service, scene: str = "S12", cut: int = 1, labels: str = "ABC") -> None:
+    """자료를 받은 것처럼 단위의 샷 목록을 둔다."""
+
+    def apply(data):
+        data["shots"] = [{"label": s, "origin": {"cut": cut, "label": s}, "use": True} for s in labels]
+
+    service.store.mutate(scene, cut, apply)
+
+
+def _cover_take(service, scene: str, cut: int, shots: str) -> str:
+    """shots 샷을 담은 것으로 기록한 테이크(영상은 가짜)."""
+    take_id = add_take(service, scene, cut)
+
+    def apply(data):
+        take = next(t for t in data["takes"] if t["id"] == take_id)
+        take["covers"] = [{"shot": s, "cut": cut, "label": s} for s in shots]
+
+    service.store.mutate(scene, cut, apply)
+    return take_id
+
+
+def test_picking_a_take_for_one_shot_trims_the_pick_that_also_had_it(service):
+    # S30 C01: T1(A~D 전체)에서 B~D를, A만 담은 T2에서 A를 쓰려는 경우.
+    _shots(service)
+    t1 = _cover_take(service, "S12", 1, "ABC")
+    t2 = _cover_take(service, "S12", 1, "A")
+    service.pick("S12", 1, t1)
+    data = service.pick("S12", 1, t2)
+    assert data["picked"] == [t1, t2]
+    assert data["pick_trimmed"] == [t1] and data["pick_replaced"] == []
+    takes = {t["id"]: t for t in data["takes"]}
+    assert [c["shot"] for c in takes[t1]["used"]] == ["B", "C"]
+    assert takes[t1]["used_text"] == "C01 B·C" and takes[t1]["covers_text"] == "C01"
+    assert takes[t2]["used_text"] is None, "담은 샷을 다 쓰면 일부가 아니다"
+    covered, _ = structure.scene_coverage(service.store.list_cuts("S12"))
+    assert covered == {(1, "A"): ["C01·T2"], (1, "B"): ["C01·T1"], (1, "C"): ["C01·T1"]}, "씬 목록에서 C01은 모두 채택"
+
+    # 쓰는 샷을 직접 고를 수도 있다. 남은 샷까지 다 가져가면 그 채택은 풀린다.
+    data = service.pick("S12", 1, t1, shots=["C"])
+    assert [c["shot"] for c in next(t for t in data["takes"] if t["id"] == t1)["used"]] == ["C"]
+    t3 = _cover_take(service, "S12", 1, "BC")
+    data = service.pick("S12", 1, t3)
+    assert data["pick_replaced"] == [t1] and data["picked"] == [t2, t3]
+    assert "used" not in next(t for t in data["takes"] if t["id"] == t1), "풀린 채택은 쓰는 샷 기록도 지운다"
+    with pytest.raises(ServiceError):
+        service.pick("S12", 1, t3, shots=[])
+
+
+def test_sequence_xml_cuts_a_piece_out_of_the_file_and_defines_the_file_once():
+    from shadow_helper import premiere
+
+    base = {"file_name": "S30_C01.mp4", "url": "clips/S30_C01.mp4", "file_duration": 15.0, "width": 992, "height": 432, "fps": 24, "audio": False, "marker": None}
+    clips = [
+        {**base, "name": "S30_C01", "in": 3.0, "duration": 4.0},
+        {**base, "name": "S30_C01", "in": 10.0, "duration": 5.0},
+    ]
+    sequence = _sequence(premiere.sequence_xml("S30 채택본", clips))
+    video = sequence.findall("media/video/track/clipitem")
+    assert [tuple(c.findtext(k) for k in ("start", "end", "in", "out", "duration")) for c in video] == [("0", "96", "72", "168", "360"), ("96", "216", "240", "360", "360")]
+    assert video[0].find("file").findtext("duration") == "360", "파일 정의에는 원본 전체 길이"
+    assert video[1].find("file").attrib == {"id": "file-1"} and len(video[1].find("file")) == 0
+    assert sequence.findtext("duration") == "216"
+
+
+needs_ffmpeg = pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="ffmpeg가 있어야 샷 경계를 찾는다")
+
+
+@needs_ffmpeg
+def test_export_cuts_the_shot_used_from_another_take_out_of_the_sequence(service, tmp_path):
+    from test_takecheck import add_checked_take
+
+    _shots(service)
+    t1 = add_checked_take(service, tmp_path, "ABC", "ABC")  # 6초, 2·4초에 하드컷
+    t2 = add_checked_take(service, tmp_path, "A", "A")
+    service.pick("S12", 1, t1)
+    service.pick("S12", 1, t2)
+
+    result = service.export_scene("S12", joined=True)
+    files = {f["take"]: f for f in result["files"]}
+    assert [f["name"] for f in result["files"]] == ["S12_C01A.mp4", "S12_C01BC.mp4"], "쓰는 샷 순서·이름"
+    assert files[t1]["partial"] and files[t1]["unused"] == ["A"]
+    [(start, end)] = files[t1]["ranges"]
+    assert abs(start - 2.0) < 0.1 and abs(end - 6.0) < 0.1
+    assert Path(result["folder"], "S12_C01BC.mp4").stat().st_size == service.store.resolve("S12", 1, f"takes/{t1}.mp4").stat().st_size, "파일은 통째로"
+
+    sequence = _sequence(Path(result["xml"]).read_text(encoding="utf-8"))
+    video = sequence.findall("media/video/track/clipitem")
+    assert [(c.findtext("start"), c.findtext("in"), c.findtext("out")) for c in video] == [("0", "0", "48"), ("48", "48", "144")]
+    assert abs(media.info(Path(result["joined"]))["duration"] - 6.0) < 0.2, "합본도 T2의 A 2초 + T1의 B·C 4초"
+    listing = Path(result["folder"], "S12_목록.txt").read_text(encoding="utf-8")
+    assert "S12_C01BC.mp4\tC01 B·C\tT1\t채택\tA 빼고 씀" in listing
+
+    reel = service.reel("S12")
+    segment = next(c for c in reel["cuts"] if c["take"] == t1)
+    assert segment["name"] == "C01 B·C" and [round(x) for x in segment["takes"][0]["range"]] == [2, 6]
+
+
+@needs_ffmpeg
+def test_without_a_shot_boundary_the_whole_take_goes_in_with_a_note(service, tmp_path):
+    from test_takecheck import add_checked_take
+
+    _shots(service)
+    t1 = add_checked_take(service, tmp_path, "AB", "A")  # A 앵커 하나로 A+B를 하드컷 없이 이어 만든 테이크
+    service.pick("S12", 1, t1, shots=["B"])
+    result = service.export_scene("S12")
+    [item] = result["files"]
+    assert item["partial"] and item["ranges"] is None
+    clip = _sequence(Path(result["xml"]).read_text(encoding="utf-8")).find("media/video/track/clipitem")
+    assert (clip.findtext("in"), clip.findtext("out")) == ("0", "96")
+    assert "직접 잘라" in clip.findtext("marker/comment")
+    assert "샷 경계를 찾지 못해 통째로" in Path(result["folder"], "S12_목록.txt").read_text(encoding="utf-8")

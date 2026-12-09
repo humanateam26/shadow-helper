@@ -434,3 +434,7 @@ dialog.viewer[open] { display: flex; flex-direction: column; }
 .checkimgs { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
 .checkimgs figure { margin: 0; }
 .checkimgs img { width: 100%; display: block; border-radius: var(--r-sm); border: 1px solid var(--line); }
+
+/* 채택한 테이크에서 쓰는 샷 */
+.usedshots { flex-wrap: wrap; }
+.usedshots .btn[aria-pressed="false"] { opacity: .55; text-decoration: line-through; }
