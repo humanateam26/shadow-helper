@@ -171,6 +171,30 @@ async def test_changed_references_after_the_draft_need_a_second_look(service):
     assert changed.value.extra == {"refs_changed": True}
 
 
+async def test_a_draft_for_another_shot_brings_back_its_own_shots(service):
+    """샷마다 초안을 따로 만들고 오가며 생성한다. 다른 샷으로 옮겨 간 뒤 앞 샷의 초안을 고쳐 저장하거나 생성해도
+    그 초안의 샷·레퍼런스 번호를 쓴다(S87, 2026-12-10: 409로 막혀 켜고 끄기를 손으로 되돌려야 했다)."""
+    service.update_settings(PROJECT)
+    await service.fetch_materials("S12", 1)
+    service.edit_shots("S12", 1, use={"A": True, "B": False, "C": False})
+    a = service.save_draft("S12", 1, prompt_en="shot A", source="manual")["drafts"][-1]
+    service.edit_shots("S12", 1, use={"A": False, "B": True, "C": False})
+    b = service.save_draft("S12", 1, prompt_en="shot B", source="manual")["drafts"][-1]
+    assert a["refs"] != b["refs"]
+
+    fixed = service.save_draft("S12", 1, prompt_en="shot A, fixed", base_version=a["version"], source="manual")["drafts"][-1]
+    assert fixed["refs"] == a["refs"], "B가 켜진 채 A 초안을 고쳐도 A의 구성을 기록한다"
+    again = service.save_draft("S12", 1, prompt_en="shot B, fixed", base_version=b["version"], source="manual")["drafts"][-1]
+    assert again["refs"] == b["refs"], "같은 샷이면 지금 구성 그대로"
+
+    total = service.estimate("S12", 1)["total"]
+    started = await service.start_generate("S12", 1, confirmed_credits=total, draft_version=fixed["version"])
+    await service.wait_idle()
+    take = next(t for t in service.cut("S12", 1)["takes"] if t["id"] == started["take"]["id"])
+    assert take["refs"] == a["refs"] and [c["label"] for c in take["covers"]] == ["A"]
+    assert [s["label"] for s in service.cut("S12", 1)["shots"] if s.get("use") is not False] == ["A"], "켜고 끄기도 A로 돌아와 있다"
+
+
 async def test_failed_generation_is_recorded_without_charge(make_service):
     service = make_service(morphic_client=fakes.FakeMorphic(polls=1, fail=True))
     await prepare_cut(service)

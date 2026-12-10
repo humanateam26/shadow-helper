@@ -15,7 +15,7 @@ from typing import Any
 from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from . import APP_NAME, __version__, paths
 from .service import Service, ServiceError
@@ -73,6 +73,9 @@ class DraftSaveBody(BaseModel):
 
 
 class GenerateBody(BaseModel):
+    # 크레딧을 쓰는 요청이라 모르는 필드(예: draft_mode 대신 draft)를 조용히 무시하지 않고 거절한다.
+    model_config = ConfigDict(extra="forbid")
+
     confirmed_credits: int | None = None
     draft_version: int | None = None
     resolution: str | None = None
@@ -82,6 +85,8 @@ class GenerateBody(BaseModel):
 
 
 class FinalizeBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     confirmed_credits: int | None = None
 
 
@@ -121,6 +126,13 @@ class RevalidatedStatic(StaticFiles):
 class ZoomBody(BaseModel):
     at: float
     region: list[float]  # x, y, w, h (화면 비율 0~1)
+
+
+class StripBody(BaseModel):
+    start: float
+    end: float
+    fps: float = 4
+    region: list[float] | None = None  # x, y, w, h (화면 비율 0~1)
 
 
 class ReviewBody(BaseModel):
@@ -332,6 +344,10 @@ def create_app(service: Service) -> FastAPI:
     @app.post("/api/cuts/{scene}/{cut}/takes/{take}/zoom")
     async def zoom_take(scene: str, cut: str, take: str, body: ZoomBody):
         return await asyncio.to_thread(service.take_zoom, scene, cut, take, body.at, body.region)
+
+    @app.post("/api/cuts/{scene}/{cut}/takes/{take}/strip")
+    async def strip_take(scene: str, cut: str, take: str, body: StripBody):
+        return await asyncio.to_thread(service.take_strip, scene, cut, take, body.start, body.end, body.fps, body.region)
 
     @app.put("/api/cuts/{scene}/{cut}/takes/{take}/review")
     async def review_take(scene: str, cut: str, take: str, body: ReviewBody):

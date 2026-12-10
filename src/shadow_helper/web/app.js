@@ -195,7 +195,7 @@ const STEP_WORD = { done: '완료', running: '진행 중', fail: '실패', picke
 const TAKE_STATUS = { queued: '대기', running: '생성 중', done: '완료', failed: '실패', cancelled: '취소' };
 const CONTI = [['shot_size', '샷 크기'], ['lens', '렌즈'], ['camera_position', '카메라 위치'], ['movement', '카메라 무브'], ['directing_point', '연출 포인트'], ['dof', '심도'], ['primary_focus', '포커스'], ['focus_planes', '포커스 면'], ['focus_transition', '포커스 전환'], ['focus_purpose', '포커스 의도']];
 const SUMMARY = [['target_summary', '이 컷의 내용'], ['source_summary', '극적 맥락'], ['continuity_before', '앞 상황'], ['continuity_after', '뒤 상황']];
-const KINDS = [['previz', '프리비즈 영상'], ['blockout', '블록아웃 (이미 만든 것)'], ['anchor', '앵커샷'], ['sheet', '캐릭터 시트'], ['background', '배경 레퍼런스'], ['prop', '소품 레퍼런스']];
+const KINDS = [['previz', '프리비즈 영상'], ['blockout', '블록아웃 (이미 만든 것)'], ['anchor', '앵커샷'], ['sheet', '캐릭터 시트'], ['background', '배경 레퍼런스'], ['prop', '소품 레퍼런스'], ['audio', '오디오 레퍼런스 (wav·mp3, 2~30초)']];
 const CLI_NAME = { claude: 'Claude Code', codex: 'Codex CLI', gemini: 'Gemini CLI' };
 
 // 라우팅 ----------------------------------------------------------------------
@@ -839,6 +839,7 @@ function renderCut() {
           <label class="row inline">해상도<select id="resolution" data-change="resolution" class="w-s"${ui.draftMode ? ' disabled' : ''}>${ui.draftMode ? '<option selected>480p</option>' : ['480p', '720p', '1080p'].map((r) => `<option${(ui.resolution || c.estimate.resolution) === r ? ' selected' : ''}>${r}</option>`).join('')}</select></label>
           <label class="check"><input type="checkbox" data-change="draftmode"${ui.draftMode ? ' checked' : ''}>드래프트 (480p 미리보기)</label>
         </div>
+        ${(est.notices || []).map((n) => `<p class="note warn small">${esc(n)}</p>`).join('')}
         ${ui.draftMode ? '<p class="small muted">드래프트는 Seedance 2.5 Draft로 빠르게 만든 480p 미리보기입니다. 마음에 들면 14일 안에 같은 영상을 1080p로 완성합니다(완성은 따로 과금).</p>' : ''}
         <div class="row between"><span class="small muted">${blocked ? esc(blocked) : generating ? '생성이 진행 중입니다' : `생성 위치: Morphic 프로젝트 <strong>${esc(c.project.name)}</strong>`}</span>
           <span class="row tight"><button class="btn sm ghost" data-act="edit-start">직접 고치기</button><button class="btn sm ghost" data-act="copy" data-what="draft">복사</button></span></div>`;
@@ -1038,7 +1039,11 @@ function renderCut() {
   const tiles = c.inputs.map((i) => {
     const busy = i.status === 'queued' || i.status === 'running';
     const isVideo = i.kind === 'previz' || i.kind === 'blockout';
-    const media = !i.url ? (busy ? '<i class="spin"></i>' : '파일 없음') : isVideo ? `<video src="${esc(i.url)}#t=0.1" preload="metadata" muted playsinline controls></video>` : `<img src="${esc(i.url)}" alt="${esc(i.title)}" loading="lazy">`;
+    const isAudio = i.kind === 'audio';
+    const media = !i.url ? (busy ? '<i class="spin"></i>' : '파일 없음')
+      : isVideo ? `<video src="${esc(i.url)}#t=0.1" preload="metadata" muted playsinline controls></video>`
+      : isAudio ? `<audio src="${esc(i.url)}" preload="metadata" controls aria-label="${esc(i.title)} 듣기"></audio>`
+      : `<img src="${esc(i.url)}" alt="${esc(i.title)}" loading="lazy">`;
     const job = i.job || {};
     const pct = Math.round((job.progress || 0) * 100);
     const progress = busy ? `<div class="bar" role="progressbar" aria-label="${esc(i.title)} 전처리 진행률" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><span style="width:${pct}%"></span></div>
@@ -1046,7 +1051,7 @@ function renderCut() {
     const prep = i.status !== 'ready' ? '' : i.kind.startsWith('anchor')
       ? `<button class="btn sm" data-act="prep" data-op="upscale" data-id="${i.id}">업스케일</button><button class="btn sm" data-act="prep" data-op="denoise" data-id="${i.id}">노이즈 제거</button>`
       : i.kind === 'previz' ? `<button class="btn sm" data-act="prep" data-op="blockout" data-id="${i.id}">블록아웃 변환</button>` : '';
-    const thumb = i.url && !isVideo
+    const thumb = i.url && !isVideo && !isAudio
       ? `<button type="button" class="thumb zoom" data-act="input-view" data-id="${i.id}" aria-label="${esc(i.title)} 크게 보기">${media}</button>`
       : `<div class="thumb">${media}</div>`;
     return `<div class="tile${i.use ? '' : ' off'}">
@@ -1070,7 +1075,7 @@ function renderCut() {
     ${tiles ? `<div class="tiles">${tiles}</div>` : '<p class="empty">아직 입력이 없습니다. master-keyframe에서 자료를 가져오거나 아래에서 파일을 추가하세요.</p>'}
     </section>`);
   // 파일 추가 칸은 따로 둔다. 전처리 진행률이 바뀔 때 고른 파일이 지워지지 않게.
-  put('cut-add', `<form class="panel addfile" data-submit="add-file"><span class="label">이 PC의 파일 추가 (프리비즈 영상, 직접 만든 앵커샷 등)</span>
+  put('cut-add', `<form class="panel addfile" data-submit="add-file"><span class="label">이 PC의 파일 추가 (프리비즈 영상, 직접 만든 앵커샷, 대사·음악 오디오 등)</span>
       <div class="row">
         <select name="kind" aria-label="종류" class="w-m">${KINDS.map(([key, label]) => `<option value="${key}">${label}</option>`).join('')}</select>
         <input type="file" name="file" aria-label="파일" required class="file">
@@ -1574,7 +1579,7 @@ function confirmRemoveInput(id) {
 
 // 입력 이미지 크게 보기. 헤더에서 내려받기·닫기, ←/→(또는 양옆 버튼)로 앞뒤 이미지로 넘긴다.
 // 넘기는 순서는 입력 칸에 보이는 순서이고, 영상 입력은 건너뛴다.
-const viewerItems = () => (state.data.cut?.inputs || []).filter((i) => i.url && i.kind !== 'previz' && i.kind !== 'blockout');
+const viewerItems = () => (state.data.cut?.inputs || []).filter((i) => i.url && i.kind !== 'previz' && i.kind !== 'blockout' && i.kind !== 'audio');
 
 function openViewer(id, focusDir = 0) {
   const items = viewerItems();

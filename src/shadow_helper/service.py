@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+import subprocess
 import time
 import uuid
 import zipfile
@@ -768,10 +769,12 @@ class Service:
         elif content is None:
             raise ServiceError("파일 내용이 없습니다.")
         suffix = Path(filename).suffix.lower()
-        wants_video = kind in prompts.VIDEO_KINDS
-        if wants_video and suffix not in media.VIDEO_EXT:
+        wanted = prompts.media_of(kind)
+        if wanted == "video" and suffix not in media.VIDEO_EXT:
             raise ServiceError(f"{prompts.KIND_LABEL[kind]}은 영상 파일(mp4, mov, webm, mkv)이어야 합니다.")
-        if not wants_video and suffix not in media.IMAGE_EXT:
+        if wanted == "audio" and suffix not in media.AUDIO_EXT:
+            raise ServiceError(f"{prompts.KIND_LABEL[kind]}는 오디오 파일(wav, mp3)이어야 합니다.")
+        if wanted == "image" and suffix not in media.IMAGE_EXT:
             raise ServiceError(f"{prompts.KIND_LABEL[kind]}은 이미지 파일(png, jpg, webp)이어야 합니다.")
 
         def apply(data: dict[str, Any]) -> None:
@@ -783,6 +786,14 @@ class Service:
                 shutil.copyfile(source_path, target)
             else:
                 target.write_bytes(content or b"")
+            meta = media.info(target)
+            length = meta.get("duration")
+            if wanted == "audio" and length is not None and not prompts.AUDIO_MIN_SECONDS <= float(length) <= prompts.AUDIO_MAX_SECONDS:
+                # Morphic이 받지 않는 길이면 생성할 때가 아니라 등록할 때 알린다.
+                target.unlink(missing_ok=True)
+                raise ServiceError(
+                    f"오디오 레퍼런스는 {prompts.AUDIO_MIN_SECONDS}~{prompts.AUDIO_MAX_SECONDS}초여야 합니다 (이 파일 {float(length):.1f}초). 잘라서 다시 넣어 주세요."
+                )
             self._add_input(
                 data,
                 kind=kind,
@@ -791,7 +802,7 @@ class Service:
                 source="작업자 파일",
                 shot=shot,
                 character_id=character_id,
-                meta=media.info(target),
+                meta=meta,
                 use=kind != "previz",
             )
             if shot and not structure.find(data, shot):
@@ -1171,17 +1182,18 @@ class Service:
             return latest["prompt_en"], latest["version"], None
         return "", None, None
 
-    def _append_draft(self, scene: str, cut: int | str, fields: dict[str, Any]) -> dict[str, Any]:
+    def _append_draft(self, scene: str, cut: int | str, fields: dict[str, Any], refs: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        """초안을 새 버전으로 붙인다. refs를 주면 지금 켜고 끄기 대신 그 레퍼런스 구성을 기록한다."""
         saved: dict[str, Any] = {}
 
         def apply(data: dict[str, Any]) -> None:
             mode = prompts.infer_mode(data)
-            refs = prompts.ordered_refs(data, mode)
+            used = refs if refs is not None else prompts.ordered_refs(data, mode)
             draft = {
                 "version": len(data["drafts"]) + 1,
                 "created_at": now_iso(),
                 "mode": mode,
-                "refs": [{"tag": r["tag"], "input_id": r["input_id"], "title": r["title"]} for r in refs],
+                "refs": [{"tag": r["tag"], "input_id": r["input_id"], "title": r["title"]} for r in used],
                 **fields,
             }
             data["drafts"].append(draft)
@@ -1313,6 +1325,67 @@ class Service:
         self._scene_scenario_file(scene).unlink(missing_ok=True)
         return self.scene_scenario(scene)
 
+    def _neighbors(self, record: dict[str, Any], cut_dir: Path) -> list[dict[str, Any]]:
+        """이번 생성의 바로 앞·뒤 샷(컷을 넘어도). 초안이 시작·끝 상태를 이어 맞추도록 앵커와 테이크 프레임을 보여 준다.
+
+        앞 샷은 그 테이크의 마지막 프레임, 뒤 샷은 첫 프레임을 준다(채택본, 없으면 최신 완료 테이크). 초안을 쓰는 CLI는
+        이 컷 폴더만 읽을 수 있어 그림은 context/ 아래로 복사한다. 업로드하는 레퍼런스가 아니다.
+        S87(2026-12-10): 켜진 샷 앵커만 보고 쓰다 보니 다음 샷과 감정의 정도가 끊기고(C04 A→B),
+        다가간 거리와 다음 샷 시작 거리가 달라 튀고(C04 D→C05 A), 다음 샷이 결과로 시작하는데 그 원인이 두 샷 어디에도 없었다(C11 B→C).
+        """
+        scene = record["scene"]
+        records = [record if r["cut"] == record["cut"] else r for r in self.store.list_cuts(scene)]
+        flat = [(r, s) for r in records for s in r.get("shots") or [] if structure.is_own(r, s)]
+        keys = [structure.cover_key(c) for c in structure.covers_for(record)]
+        spots = [i for i, (r, s) in enumerate(flat) if structure.origin_of(r, s) in keys]
+        if not spots:
+            return []
+        found = []
+        for position, index in (("앞", min(spots) - 1), ("뒤", max(spots) + 1)):
+            if not 0 <= index < len(flat) or structure.origin_of(*flat[index]) in keys:
+                continue
+            owner, shot = flat[index]
+            key = structure.origin_of(owner, shot)
+            code = f"{owner['label']} 샷 {shot['label']}"
+            files: list[dict[str, str]] = []
+            anchors = [i for i in owner["inputs"] if i["kind"] in prompts.ANCHOR_KINDS and i.get("shot") == shot["label"] and i.get("status") == "ready" and i.get("file")]
+            anchors.sort(key=lambda i: not i.get("use"))
+            if anchors:
+                source = self.store.resolve(scene, owner["label"], anchors[0]["file"])
+                target = cut_dir / "context" / f"{'prev' if position == '앞' else 'next'}_{owner['label']}{shot['label']}_anchor{source.suffix.lower()}"
+                if source.is_file():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    if not target.exists() or target.stat().st_size != source.stat().st_size or int(target.stat().st_mtime) != int(source.stat().st_mtime):
+                        shutil.copy2(source, target)
+                    files.append({"what": "앵커", "file": target.relative_to(cut_dir).as_posix()})
+            done = [t for t in owner["takes"] if t.get("status") == "done" and t.get("file") and key in (structure.used_keys(owner, t) or set())]
+            take = next((t for t in reversed(done) if t["id"] in owner["picked"]), done[-1] if done else None)
+            state = f"채택 {take['id']}" if take and take["id"] in owner["picked"] else f"채택 전, 최신 {take['id']}" if take else "테이크 없음"
+            if take:
+                order = [structure.cover_key(c) for c in take.get("covers") or []]
+                # 테이크가 여러 샷을 담았으면 그 샷이 테이크의 끝(앞 샷)이나 처음(뒤 샷)일 때만 프레임이 그 샷의 것이다.
+                edge = not order or order[-1 if position == "앞" else 0] == key
+                video = self.store.resolve(scene, owner["label"], take["file"])
+                if edge and video.is_file():
+                    word = "last" if position == "앞" else "first"
+                    target = cut_dir / "context" / f"{'prev' if position == '앞' else 'next'}_{owner['label']}{shot['label']}_{Path(take['file']).stem}_{word}.jpg"
+                    if not target.exists():
+                        length = float((take.get("meta") or {}).get("duration") or media.info(video).get("duration") or 0)
+                        try:
+                            grabbed = takecheck.grab(video, max(length - 0.1, 0) if position == "앞" else 0, target)
+                        except (takecheck.CheckError, OSError, subprocess.SubprocessError):
+                            grabbed = None
+                    else:
+                        grabbed = target
+                    if grabbed:
+                        what = f"{take['id']}의 {'마지막' if position == '앞' else '첫'} 프레임"
+                        files.append({"what": what, "file": target.relative_to(cut_dir).as_posix()})
+            conti = [f"{label}: {shot[k]}" for k, label in prompts.CONTI_FIELDS if k in ("shot_size", "directing_point") and shot.get(k)]
+            if shot.get("note"):
+                conti.append(f"작업자 메모: {shot['note']}")
+            found.append({"position": position, "where": code, "state": state, "conti": " / ".join(conti), "files": files})
+        return found
+
     def _scenario_for(self, record: dict[str, Any]) -> dict[str, Any] | None:
         """요청문에 넣을 시나리오: 씬 전체 원문과, 이번 생성이 담는 컷들의 부분(다른 컷에서 가져온 샷의 컷 포함)."""
         source, path = self._scenario_source(record["scene"])
@@ -1371,8 +1444,10 @@ class Service:
         cut_dir = self.store.cut_dir(scene, cut)
         cut_dir.mkdir(parents=True, exist_ok=True)
         scene_text = self._scenario_for(record)
+        neighbors = self._neighbors(record, cut_dir)
         common = dict(
-            skill=skill, mode=mode, seconds=seconds, seconds_fixed=seconds_fixed, refs=refs, cut_dir=cut_dir, instruction=instruction, base_prompt=base_prompt
+            skill=skill, mode=mode, seconds=seconds, seconds_fixed=seconds_fixed, refs=refs, cut_dir=cut_dir, instruction=instruction, base_prompt=base_prompt,
+            neighbors=neighbors,
         )
         # 새 대화는 씬 시나리오 전체를 한 번 읽히고, 이어 가는 대화에는 이번 컷 부분만 다시 붙인다.
         request = prompts.build_request(record, scenario=scene_text, scenario_full=True, **common)
@@ -1386,6 +1461,8 @@ class Service:
         # 이미지마다 파일 크기·수정 시각을 표시로 남겨, 이어 가는 대화에서는 그 대화에 아직 없는(새로 들어왔거나 바뀐) 이미지만
         # 다시 열게 한다. 같은 이미지를 수정 요청마다 다시 넣으면 대화만 커진다.
         image_refs = [ref for ref in refs if media.is_image(cut_dir / ref["file"])]
+        # 앞뒤 샷 그림도 같은 방식으로 붙인다(업로드하지 않는 참고 그림). 이어 가는 대화에서 번호 대신 이름으로 열게 한다.
+        image_refs += [{"tag": f"{n['position']} 샷 {f['what']}", "file": f["file"]} for n in neighbors for f in n["files"]]
         marks = {ref["file"]: _image_mark(cut_dir / ref["file"]) for ref in image_refs}
         current = self._conversations(scene, cut).get(cli)
         seen = set((current or {}).get("images") or [])
@@ -1506,6 +1583,7 @@ class Service:
         cut_dir = self.store.cut_dir(scene, cut)
         request = prompts.build_request(
             record,
+            neighbors=self._neighbors(record, cut_dir),
             skill=skill,
             mode=mode,
             seconds_fixed=seconds_fixed,
@@ -1551,6 +1629,14 @@ class Service:
         record = self.store.load(scene, cut)
         _, base_v, base_t = self._draft_base(record, base_version, base_take, instruction or "수정")
         mode = prompts.infer_mode(record)
+        # 다른 샷으로 켜고 끈 뒤 앞 초안을 고쳐 저장하면, 고친 초안은 앞 초안의 샷과 레퍼런스 번호를 그대로 쓴다.
+        # 같은 샷에서 시트만 켜고 끈 것이면 작업자가 번호를 맞춰 고쳤을 수 있으니 지금 구성을 기록한다.
+        base = next((d for d in record["drafts"] if d["version"] == int(base_version)), None) if base_version else None
+        keep_refs = None
+        if base and base.get("refs"):
+            now = prompts.ordered_refs(record, mode)
+            if prompts.shots_in_refs(record, base["refs"]) != prompts.shots_in_refs(record, now):
+                keep_refs = base["refs"]
         self._append_draft(
             scene,
             cut,
@@ -1569,6 +1655,7 @@ class Service:
                 "note": note.strip(),
                 "elapsed_s": None,
             },
+            refs=keep_refs,
         )
         return self.cut(scene, cut)
 
@@ -1606,7 +1693,8 @@ class Service:
         except ValueError as error:
             raise ServiceError(str(error)) from error
         limit = int(self.settings.get("daily_credit_limit") or 0)
-        result.update({"spent_today": self._spent_today(), "daily_limit": limit})
+        notice = prompts.idle_prop_notice(record)
+        result.update({"spent_today": self._spent_today(), "daily_limit": limit, "notices": [notice] if notice else []})
         return result
 
     async def start_generate(
@@ -1641,11 +1729,24 @@ class Service:
         now_map = [(r["tag"], r["input_id"]) for r in refs]
         draft_map = [(r["tag"], r["input_id"]) for r in draft.get("refs") or []]
         if draft_map and draft_map != now_map and not force_refs:
+            # 다른 샷으로 옮겨 간 뒤 앞 샷의 초안으로 생성하면(샷마다 초안을 따로 만들고 오가며 생성하는 흐름),
+            # 그 초안을 쓸 때의 켜고 끄기로 되돌린다. 같은 샷에서 시트만 바꾼 것은 작업자 의도일 수 있으니 묻는다.
+            trial = json.loads(json.dumps(record))
+            prompts.select_refs(trial, draft["refs"])
+            moved = prompts.shots_in_refs(record, draft["refs"]) != prompts.shots_in_refs(record, refs)
+            if moved and [(r["tag"], r["input_id"]) for r in prompts.ordered_refs(trial, prompts.infer_mode(trial))] == draft_map:
+                self.store.mutate(scene, cut, lambda data: prompts.select_refs(data, draft["refs"]))
+                record = self.store.load(scene, cut)
+                mode = prompts.infer_mode(record)
+                refs = prompts.ordered_refs(record, mode)
+                now_map = draft_map
+        if draft_map and draft_map != now_map and not force_refs:
             raise ServiceError(
-                "초안을 만든 뒤 레퍼런스 구성이 바뀌어 @image/@video 번호가 맞지 않습니다. 초안을 다시 만들거나, 그대로 진행하려면 다시 확인해 주세요.",
+                "초안을 만든 뒤 레퍼런스 구성이 바뀌어 @image/@video/@audio 번호가 맞지 않습니다. 초안을 다시 만들거나, 그대로 진행하려면 다시 확인해 주세요.",
                 409,
                 refs_changed=True,
             )
+        self._check_audio_refs(record, refs)
         estimate = self.estimate(scene, cut, resolution, seconds or draft.get("seconds"), draft=draft_mode)
         if confirmed_credits is None or int(confirmed_credits) != estimate["total"]:
             raise ServiceError(
@@ -1699,6 +1800,19 @@ class Service:
         self._spawn(activity, lambda: self._run_generate(scene, cut, created["id"], activity))
         return {"take": created, "cut": self.cut(scene, cut)}
 
+    @staticmethod
+    def _check_audio_refs(record: dict[str, Any], refs: list[dict[str, Any]]) -> None:
+        """Morphic이 받는 오디오 레퍼런스 한도(개수·합친 길이)를 생성 전에 확인한다. 넘으면 크레딧을 쓰기 전에 알린다."""
+        audios = [r for r in refs if r["media"] == "audio"]
+        if len(audios) > prompts.AUDIO_MAX_COUNT:
+            raise ServiceError(f"오디오 레퍼런스는 {prompts.AUDIO_MAX_COUNT}개까지 쓸 수 있습니다 (지금 {len(audios)}개). 몇 개를 '생성에 사용'에서 꺼 주세요.", 409)
+        total = 0.0
+        for ref in audios:
+            item = next((i for i in record["inputs"] if i["id"] == ref["input_id"]), {})
+            total += float((item.get("meta") or {}).get("duration") or 0)
+        if total > prompts.AUDIO_MAX_SECONDS:
+            raise ServiceError(f"오디오 레퍼런스는 합쳐서 {prompts.AUDIO_MAX_SECONDS}초까지입니다 (지금 {total:.1f}초). 몇 개를 '생성에 사용'에서 꺼 주세요.", 409)
+
     def _patch_take(self, scene: str, cut: int | str, take_id: str, fields: dict[str, Any]) -> None:
         def apply(data: dict[str, Any]) -> None:
             take = next((t for t in data["takes"] if t["id"] == take_id), None)
@@ -1716,6 +1830,7 @@ class Service:
             if not generation_id:
                 image_ids: list[str] = []
                 video_ids: list[str] = []
+                audio_ids: list[str] = []
                 for ref in take["refs"]:
                     item = next(i for i in record["inputs"] if i["id"] == ref["input_id"])
                     uploaded = item.get("morphic") or {}
@@ -1726,7 +1841,7 @@ class Service:
                         asset = await self.morphic.upload(self.store.resolve(scene, cut, item["file"]), name, take["project_id"])
                         uploaded = {"asset_id": asset["id"], "project_id": take["project_id"], "name": name}
                         self._patch_input(scene, cut, item["id"], lambda i, _d, u=uploaded: i.update({"morphic": u}))
-                    (video_ids if ref["tag"].startswith("@video") else image_ids).append(uploaded["asset_id"])
+                    (video_ids if ref["tag"].startswith("@video") else audio_ids if ref["tag"].startswith("@audio") else image_ids).append(uploaded["asset_id"])
                 activity["stage"] = "생성 요청"
                 started = await self.morphic.generate_video(
                     prompt=take["prompt_en"],
@@ -1735,6 +1850,7 @@ class Service:
                     resolution=take["resolution"],
                     image_asset_ids=image_ids,
                     video_asset_ids=video_ids,
+                    audio_asset_ids=audio_ids,
                     max_credits=pricing.credit_cap(take["credits_estimated"]),
                     idempotency_key=take["idempotency_key"],
                     model=take.get("model") or pricing.MODEL,
@@ -2178,6 +2294,26 @@ class Service:
             raise ServiceError("그 시각의 프레임을 꺼내지 못했습니다.", 409)
         return {"path": str(made), "file": name, "caption": f"{take_id} {float(at):.2f}초, 영역 {region} 확대 (단순 확대)"}
 
+    def take_strip(self, scene: str, cut: int | str, take_id: str, start: float, end: float, fps: float = 4, region: list[float] | None = None) -> dict[str, Any]:
+        """start~end초를 fps로 뽑아 한 장에 격자로 붙인 이미지(region이 있으면 그 부분만). 동작이 이어지는지 볼 때 쓴다."""
+        record = self.store.load(scene, cut)
+        take = next((t for t in record["takes"] if t["id"] == take_id), None)
+        if take is None or not take.get("file"):
+            raise ServiceError(f"영상이 있는 테이크가 아닙니다: {take_id}", 404)
+        if region is not None and len(region) != 4:
+            raise ServiceError("region은 [x, y, w, h] (화면 비율 0~1)로 주세요.", 422)
+        key = f"{float(start):.2f}_{float(end):.2f}_{float(fps):g}" + ("_" + "_".join(f"{float(v):.2f}" for v in region) if region else "")
+        name = f"takes/{take_id}_check/strip_{key}.jpg"
+        try:
+            made, times, cols = takecheck.strip(self.store.resolve(scene, cut, take["file"]), float(start), float(end), float(fps), tuple(region) if region else None, self.store.resolve(scene, cut, name))
+        except takecheck.CheckError as error:
+            raise ServiceError(str(error), 409) from error
+        if not made:
+            raise ServiceError("그 구간의 프레임을 꺼내지 못했습니다.", 409)
+        where = f", 영역 {region}" if region else ""
+        caption = f"{take_id} {times[0]:.2f}~{times[-1]:.2f}초 연속 프레임 {len(times)}장{where} — 왼쪽 위부터 시간 순, 한 줄에 {cols}장: " + ", ".join(f"{x:.2f}" for x in times)
+        return {"path": str(made), "file": name, "times": times, "caption": caption}
+
     def review(self, scene: str, cut: int | str, take_id: str, *, verdict: str, notes: str = "", revision: str = "", by: str = "") -> dict[str, Any]:
         """검수 판단을 테이크에 남긴다. verdict: ok(문제없음)·check(사람이 볼 것)·problem(문제 있음). 빈 verdict면 지운다."""
         verdict = (verdict or "").strip()
@@ -2272,6 +2408,19 @@ class Service:
         같은 폴더에 클립을 순서대로 놓은 프리미어 시퀀스 XML(<씬>.xml)도 쓴다.
         package=True면 편집자에게 넘길 <씬>_편집용.zip(합본 + clips 폴더의 개별 클립 + XML + 목록)도 만든다. 합본이 들어가므로 joined도 켠다.
         """
+        try:
+            return self._export_scene(scene, joined=joined, include_unpicked=include_unpicked, package=package)
+        except PermissionError as error:
+            # Windows에서는 플레이어·프리미어·압축 프로그램이 연 파일을 바꾸거나 지울 수 없다. 500 대신 어느 파일인지 알려 준다.
+            # 임시 파일을 바꿔 넣다 막히면(os.replace) filename은 임시 파일, filename2가 열려 있는 파일이다.
+            locked = error.filename2 or error.filename
+            name = Path(locked).name if locked else "내보낸 파일 중 하나"
+            raise ServiceError(
+                f"{name}이(가) 다른 프로그램(영상 플레이어, 프리미어, 압축 프로그램, 탐색기 미리 보기 등)에서 열려 있어 바꾸지 못했습니다. 그 파일을 닫고 다시 내보내 주세요.",
+                409,
+            ) from error
+
+    def _export_scene(self, scene: str, *, joined: bool, include_unpicked: bool, package: bool) -> dict[str, Any]:
         joined = joined or package
         prefix = paths.safe_name(scene)
         folder = self.export_dir(scene)
@@ -2354,10 +2503,14 @@ class Service:
         if joined:
             try:
                 parts: list[Any] = []
-                for item in files:
+                captions: list[str | None] = []
+                for item, take in zip(files, takes):
                     path = Path(item["path"])
-                    parts += [(path, start, end) for start, end in item["ranges"]] if item["ranges"] else [path]
-                media.join(parts, joined_file)
+                    pieces_of = [(path, start, end) for start, end in item["ranges"]] if item["ranges"] else [path]
+                    parts += pieces_of
+                    # 480p 미리보기(1080p 완성 전) 구간은 합본에서 알아보게 좌상단에 파일 이름을 얹는다. 개별 클립은 그대로 둔다.
+                    captions += [Path(item["name"]).stem if take.get("resolution") == "480p" else None] * len(pieces_of)
+                media.join(parts, joined_file, captions=captions)
                 result["joined"] = str(joined_file)
             except media.JoinError as error:
                 result["join_error"] = str(error)

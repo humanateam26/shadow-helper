@@ -36,7 +36,8 @@ async def test_each_cut_keeps_its_own_conversation(make_service):
     assert cli.calls[0]["read_dirs"] == [cut_dir], "읽기 권한은 이 컷 폴더만"
     assert (cut_dir / "conversation.json").is_file()
     shown = [Path(p) for p in cli.calls[0]["images"]]
-    assert shown and all(p.is_file() and p.suffix == ".png" for p in shown) and len(shown) == len(first["refs"])
+    assert shown and all(p.is_file() and p.suffix == ".png" for p in shown) and len(shown) == len(first["refs"]) + 1
+    assert shown[-1] == cut_dir / "context" / "next_C02A_anchor.png", "다음 샷(C02 A) 앵커도 참고 그림으로 붙인다"
 
     # 다른 컷은 C01의 대화를 이어 가지 않고 자기 대화를 연다.
     second = await draft(service, 2)

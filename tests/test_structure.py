@@ -272,6 +272,26 @@ async def test_length_and_characters_follow_the_shots_being_made(service):
     assert "- 매니저 (MANAGER)" in section and "소라" not in section
 
 
+async def test_request_lists_the_shots_left_out_with_their_conti_and_picks(service):
+    """샷 하나만 켜고 생성하면 다른 샷의 대사를 끌어왔다(S87 C02 샷 A에 B·C의 채택된 대사, 2026-12-09).
+    끈 샷도 연출 포인트와 채택 여부를 참고로 적고, 그 샷 몫의 대사·동작은 넣지 말라고 한다."""
+    await service.fetch_materials("S12", 1)
+    assert "## 같은 컷의 다른 샷" not in service.brief("S12", 1)["request"], "모든 샷을 켜면 적지 않는다"
+
+    service.edit_shots("S12", 1, use={"A": False, "C": False})
+    service.store.mutate("S12", 1, lambda d: (
+        d["takes"].append({"id": "T1", "status": "done", "covers": [{"shot": "C", "cut": 1, "label": "C"}]}),
+        d["picked"].append("T1"),
+    ))
+    request = service.brief("S12", 1)["request"]
+    section = request.split("## 같은 컷의 다른 샷")[1].split("## ")[0]
+    assert "- 샷 A · 이번 샷보다 앞 · 아직 채택 없음" in section
+    assert "- 샷 C · 이번 샷보다 뒤 · 채택됨(C01·T1)" in section
+    assert "이번 프롬프트에 넣지 않는다" in section
+    conti = request.split("## 콘티")[1].split("## 같은 컷의 다른 샷")[0]
+    assert "- 샷 B" in conti and "- 샷 A" not in conti and "- 샷 C" not in conti
+
+
 def test_request_drops_the_word_limit(service):
     """Codex가 스킬의 900단어 상한을 지키느라 연기를 줄였다(2026-11-24). 상한을 없애고(2026-11-25) 대신 반복을 막는다."""
     request = service.brief("S12", 1)["request"]
@@ -283,10 +303,12 @@ def test_request_drops_the_word_limit(service):
 
 
 def test_request_asks_for_a_detailed_timeline(service):
-    """작업자는 연기만큼 타임라인도 자세하길 원한다(2026-11-25). 스킬의 '동작은 대략적으로'를 넘어 시점을 촘촘히 적게 한다."""
+    """작업자는 연기만큼 타임라인도 자세하길 원한다(2026-11-25). 스킬의 '동작은 대략적으로'를 넘어 시점을 촘촘히 적게 한다.
+    다만 분량을 채우려고 동작을 지어내지 않게, 목표 길이와 '3초 넘게 비지 않게'는 뺐다(2026-12-09)."""
     request = service.brief("S12", 1)["request"]
     section = request.split("## 분량")[1].split("## 출력")[0]
-    assert "타임라인도 연기만큼 자세히 쓴다" in section and "3초 넘게 시점이 비는 곳이 없게" in section
+    assert "타임라인도 연기만큼 자세히 쓴다" in section and "빈 시간을 메우려고 새 동작을 넣지 않는다" in section
+    assert "150~220단어" not in section and "3초 넘게 시점이 비는 곳이 없게" not in section
     assert "Timeline의 카메라·초점 설명" not in section  # 넘칠 때 Timeline을 먼저 줄이라는 옛 지시가 남지 않았다
     # 이어 가는 대화의 요청문에도 들어간다
     assert "타임라인도 연기만큼 자세히 쓴다" in prompts.resume_request(request)
@@ -303,12 +325,20 @@ async def test_props_and_backgrounds_come_in_switched_off(service):
 
     detail = service.cut("S20", 1)
     prop = next(i for i in detail["inputs"] if i["kind"] == "prop")
-    assert "보석함" not in service.brief("S20", 1)["request"], "꺼 둔 소품은 요청문에 없다"
+    off = service.brief("S20", 1)["request"]
+    assert "소품 레퍼런스 보석함" not in off and "ivory jewelry case" not in off, "꺼 둔 소품은 에셋으로 올리지 않는다"
+    # 다만 master-keyframe가 켠 샷(B)에 쓰라고 한 것이면 꺼져 있다고 알린다(S87 C06 C+C07 A: 소품이 빠진 채 생성됨).
+    assert "## 꺼 둔 소품·배경 레퍼런스" in off and "- 보석함 (샷 B)" in off
+    assert service.estimate("S20", 1)["notices"] == ["master-keyframe가 이번 샷에 쓰라고 한 레퍼런스가 꺼져 있습니다: 보석함(샷 B). 화면에 나오면 켜 주세요."]
+    service.edit_shots("S20", 1, use={"B": False})
+    assert "꺼 둔 소품" not in service.brief("S20", 1)["request"] and service.estimate("S20", 1)["notices"] == [], "B를 빼면 알리지 않는다"
+    service.edit_shots("S20", 1, use={"B": True})
     detail = service.update_input("S20", 1, prop["id"], use=True)
     kinds = [next(i["kind"] for i in detail["inputs"] if i["id"] == r["input_id"]) for r in detail["refs"]]
     assert kinds.index("prop") < kinds.index("anchor") and kinds.index("sheet") < kinds.index("prop"), "i2v: 시트 → 배경 → 소품 → 앵커"
     request = service.brief("S20", 1)["request"]
     assert "소품 레퍼런스 보석함" in request and "설명: A small ivory jewelry case with a gold clasp." in request
+    assert "꺼 둔 소품" not in request and service.estimate("S20", 1)["notices"] == []
 
 
 async def test_conti_seconds_are_only_a_starting_point(make_service):
@@ -335,3 +365,34 @@ async def test_conti_seconds_are_only_a_starting_point(make_service):
     await service.wait_idle()
     latest = service.cut("S12", 1)["drafts"][-1]
     assert (latest["seconds"], latest["seconds_by"]) == (10, "worker")
+
+
+async def test_request_shows_the_shots_just_before_and_after_across_cuts(service):
+    """앞·뒤 샷의 앵커와 테이크 끝·첫 프레임을 이 컷 폴더로 복사해 보여 준다. 업로드하는 레퍼런스는 아니다(S87, 2026-12-10)."""
+    import shutil as _shutil
+
+    for cut in (1, 2, 3):
+        await service.fetch_materials("S17", cut)
+    take = await generate(service, "S17", 1)
+    service.pick("S17", 1, take["id"])
+
+    request = service.brief("S17", 2)["request"]
+    section = request.split("## 바로 앞·뒤 샷")[1].split("\n## ")[0]
+    assert "- 앞: C01 샷 A (채택 T1)" in section and "- 뒤: C03 샷 A (테이크 없음)" in section
+    cut_dir = service.store.cut_dir("S17", 2)
+    assert f"앵커: {cut_dir / 'context'}" in section, "다른 컷 앵커는 이 컷 폴더로 복사한다(CLI는 이 폴더만 읽는다)"
+    assert (cut_dir / "context" / "prev_C01A_anchor.png").is_file() and (cut_dir / "context" / "next_C03A_anchor.png").is_file()
+    if _shutil.which("ffmpeg"):
+        assert "T1의 마지막 프레임" in section and (cut_dir / "context" / "prev_C01A_T1_last.jpg").is_file()
+    assert "@image" not in section.split("- 이 그림들은")[0], "참고 그림에는 업로드 번호를 매기지 않는다"
+
+
+async def test_neighbors_within_a_cut_skip_the_shots_being_generated(service):
+    await service.fetch_materials("S12", 1)
+    await service.fetch_materials("S12", 2)
+    service.edit_shots("S12", 1, use={"A": False, "B": True, "C": False})
+    section = service.brief("S12", 1)["request"].split("## 바로 앞·뒤 샷")[1]
+    assert "- 앞: C01 샷 A (테이크 없음)" in section and "- 뒤: C01 샷 C (테이크 없음)" in section
+    service.edit_shots("S12", 1, use={"A": True, "B": True, "C": True})
+    request = service.brief("S12", 1)["request"]
+    assert "- 뒤: C02 샷 A" in request and "- 앞:" not in request, "씬의 첫 샷이면 앞 샷이 없다"

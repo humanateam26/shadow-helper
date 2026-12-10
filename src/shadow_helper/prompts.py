@@ -7,9 +7,16 @@ import re
 from pathlib import Path
 from typing import Any
 
+from . import structure
+
 ANCHOR_KINDS = ("anchor", "anchor_upscaled", "anchor_clean")
 IMAGE_KINDS = ANCHOR_KINDS + ("sheet", "background", "prop")
 VIDEO_KINDS = ("blockout", "previz")
+AUDIO_KINDS = ("audio",)
+# Morphic Seedance 2.5(Draft 포함)가 받는 오디오 레퍼런스: 10개까지, 하나에 2~30초, 합쳐서 30초까지(2026-12-10 모델 목록).
+AUDIO_MAX_COUNT = 10
+AUDIO_MIN_SECONDS = 2
+AUDIO_MAX_SECONDS = 30
 
 KIND_LABEL = {
     "anchor": "앵커샷 원본",
@@ -20,6 +27,7 @@ KIND_LABEL = {
     "sheet": "캐릭터 시트",
     "background": "배경 레퍼런스",
     "prop": "소품 레퍼런스",
+    "audio": "오디오 레퍼런스",
 }
 
 
@@ -43,6 +51,7 @@ def ordered_refs(data: dict[str, Any], mode: str | None = None) -> list[dict[str
       v2v: 앵커(샷 순서) → 캐릭터 시트 → 배경 → 소품, 영상은 블록아웃
       i2v: 캐릭터 시트 → 배경 → 소품 → 앵커(샷 순서)
     소품은 스킬이 정한 순서에 없어서, 같은 "보조 레퍼런스"인 배경 바로 뒤에 둔다.
+    오디오(대사·음악·효과음)는 두 방식 모두 @audio1부터 샷 순서, 같은 샷이면 등록 순서로 붙인다.
     """
     mode = mode or infer_mode(data)
     off = excluded_shots(data)
@@ -57,13 +66,20 @@ def ordered_refs(data: dict[str, Any], mode: str | None = None) -> list[dict[str
     props = [i for i in usable if i["kind"] == "prop"]
     images = anchors + sheets + backgrounds + props if mode == "v2v" else sheets + backgrounds + props + anchors
     videos = sorted((i for i in usable if i["kind"] in VIDEO_KINDS), key=by_shot) if mode == "v2v" else []
+    audios = sorted((i for i in usable if i["kind"] in AUDIO_KINDS), key=by_shot)
 
     refs = []
     for index, item in enumerate(images, start=1):
         refs.append(_ref(f"@image{index}", item))
     for index, item in enumerate(videos, start=1):
         refs.append(_ref(f"@video{index}", item))
+    for index, item in enumerate(audios, start=1):
+        refs.append(_ref(f"@audio{index}", item))
     return refs
+
+
+def media_of(kind: str) -> str:
+    return "video" if kind in VIDEO_KINDS else "audio" if kind in AUDIO_KINDS else "image"
 
 
 def _ref(tag: str, item: dict[str, Any]) -> dict[str, Any]:
@@ -73,8 +89,32 @@ def _ref(tag: str, item: dict[str, Any]) -> dict[str, Any]:
         "kind": item["kind"],
         "title": item.get("title") or KIND_LABEL.get(item["kind"], item["kind"]),
         "file": item["file"],
-        "media": "video" if item["kind"] in VIDEO_KINDS else "image",
+        "media": media_of(item["kind"]),
     }
+
+
+
+def shots_in_refs(data: dict[str, Any], refs: list[dict[str, Any]]) -> set[str]:
+    """레퍼런스 목록(초안·테이크에 기록된 것)이 담은 샷. 앵커·영상처럼 샷에 딸린 입력으로 안다."""
+    ids = {r["input_id"] for r in refs}
+    return {i["shot"] for i in data["inputs"] if i["id"] in ids and i.get("shot")}
+
+
+def select_refs(data: dict[str, Any], refs: list[dict[str, Any]]) -> None:
+    """초안을 쓸 때의 켜고 끄기로 되돌린다: 그 초안의 샷만 켜고, 시트·배경·소품은 그 초안에 쓴 것만 켠다.
+
+    초안의 @image 번호는 그 초안을 쓸 때 켜져 있던 입력을 따른다. 다른 샷을 켜고 끈 뒤 앞 초안으로 생성하면
+    번호가 어긋나 막혔다(S87, 2026-12-10). 입력이 없는 샷(앵커 없는 샷)의 켜고 끄기는 건드리지 않는다.
+    """
+    ids = {r["input_id"] for r in refs}
+    shots = shots_in_refs(data, refs)
+    with_inputs = {i["shot"] for i in data["inputs"] if i.get("shot")}
+    for shot in data.get("shots") or []:
+        if shot["label"] in with_inputs:
+            shot["use"] = shot["label"] in shots
+    for item in data["inputs"]:
+        if not item.get("shot") or item["shot"] in shots:
+            item["use"] = item["id"] in ids
 
 
 CONTI_FIELDS = [
@@ -130,6 +170,7 @@ def build_request(
     scenario: dict[str, Any] | None = None,
     scenario_full: bool = True,
     seconds_fixed: bool = True,
+    neighbors: list[dict[str, Any]] | None = None,
 ) -> str:
     lines = [
         f"너는 지금 `{skill}` 스킬을 실행한다. 현재 작업 폴더의 SKILL.md를 처음부터 끝까지 읽고,",
@@ -174,6 +215,8 @@ def build_request(
             for key, label in (("target_summary", "이 컷의 내용"), ("source_summary", "극적 맥락"), ("continuity_before", "앞 상황"), ("continuity_after", "뒤 상황")):
                 if summary.get(key):
                     lines.append(f"  - {label}: {summary[key]}")
+    lines += other_shot_lines(data, shots)
+    lines += neighbor_lines(neighbors or [], cut_dir)
     # 씬에 연결된 캐릭터는 엑스트라까지 수십 명일 수 있다. 작업자가 시트를 켠 캐릭터가 있으면 그 캐릭터만 적고,
     # ID(CHAR_C190A6786E83)만으로는 누구인지 알 수 없으니 master-keyframe의 별칭을 같이 적는다.
     characters = materials.get("characters") or []
@@ -210,8 +253,21 @@ def build_request(
         if meta.get("cut_times"):
             detail.append("자동 검출 컷 시점(초): " + ", ".join(str(t) for t in meta["cut_times"]))
         lines.append(f"- {ref['tag']} = {' · '.join(detail)} — 파일: {cut_dir / ref['file']}")
+    idle = idle_props(data)
+    if idle:
+        lines += ["", "## 꺼 둔 소품·배경 레퍼런스 (master-keyframe가 이번 샷에 쓰라고 한 것 · 업로드하지 않음)"]
+        lines += [f"- {i['label']} (샷 {', '.join(i['shots'])})" for i in idle]
+        lines.append(
+            "- @번호를 붙이지 않는다. 앵커나 콘티에 이 소품이 보이면 '가정' 줄에"
+            " '소품 레퍼런스 {이름}이 꺼져 있음 — 모양이 달라질 수 있음'이라고 적어 작업자에게 알린다."
+        )
     if mode == "v2v" and any(r["kind"] == "blockout" for r in refs):
         lines.append("- 프리비즈 등급: depth+클레이 합성 (depth-your-3d로 만든 블록아웃). 오디오 없음.")
+    if any(r["kind"] in AUDIO_KINDS for r in refs):
+        lines.append(
+            "- 오디오 레퍼런스(@audio)는 작업자가 붙인 소리다. 파일을 들을 수 없으니 파일 이름·길이와 시나리오로 무엇인지 판단해,"
+            " 프롬프트에서 @audio 번호로 무엇을 맞출지(대사 립싱크, 음악 박자, 효과음 타이밍) 적는다. 무엇인지 분명하지 않으면 '가정' 줄에 적는다."
+        )
 
     if base_prompt.strip():
         lines += [
@@ -235,6 +291,88 @@ def build_request(
     return "\n".join(lines)
 
 
+def neighbor_lines(neighbors: list[dict[str, Any]], cut_dir: Path) -> list[str]:
+    """바로 앞·뒤 샷의 앵커와 테이크 프레임. 업로드하지 않고 시작·끝 상태를 이어 맞추는 데만 쓴다."""
+    if not neighbors:
+        return []
+    lines = ["", "## 바로 앞·뒤 샷 (이번 생성에 넣지 않음 · 이어짐을 맞추는 참고 그림)"]
+    for item in neighbors:
+        head = f"- {item['position']}: {item['where']} ({item['state']})"
+        lines.append(head + (f" — {item['conti']}" if item.get("conti") else ""))
+        for picture in item["files"]:
+            lines.append(f"  - {picture['what']}: {cut_dir / picture['file']}")
+    lines += [
+        "- 이 그림들은 업로드하지 않는다(@image 번호 없음). 직접 열어 보고 이어짐만 맞춘다:",
+        "  - 이번 샷의 시작은 앞 샷의 끝(마지막 프레임이 있으면 그것, 없으면 앵커)에서 이어지게: 인물 위치와 거리, 자세, 손에 든 것, 감정의 정도.",
+        "  - 이번 샷의 끝은 뒤 샷의 시작(첫 프레임이 있으면 그것, 없으면 앵커)으로 이어지게: 뒤 샷이 우는 얼굴이면 이번 샷 끝에는 울음이 시작돼 있고, 뒤 샷이 결과(화면에 떨어진 눈물, 쪼그려 앉은 자세)로 시작하면 이번 샷이 그 원인(떨어지는 눈물, 다가가 멈춘 거리)으로 끝난다.",
+        "  - 앞뒤 샷의 대사와 동작 자체는 이번 프롬프트에 넣지 않는다.",
+        "  - 앞 샷과 구도가 거의 같은데 소품이나 자세가 이유 없이 달라지면(손에 없던 물건이 생김 등) 프롬프트로 메우지 말고 '가정' 줄 맨 앞에 적어 작업자에게 알린다.",
+    ]
+    return lines
+
+
+def idle_props(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """master-keyframe가 이번에 켠 샷에 쓰라고 한 소품·배경 레퍼런스 중 꺼 둔 것.
+
+    소품은 처음에 꺼 두고 켜는 것은 작업자가 정한다(2026-11-24). 다만 깜빡 빠뜨리기 쉬워서 알려 준다:
+    S87 C06 C+C07 A는 소품 레퍼런스가 꺼진 채 생성돼 작업자가 다시 생성을 요청했다(2026-12-10).
+    """
+    on = [structure.origin_of(data, s)[1] for s in data.get("shots") or [] if s.get("use") is not False and structure.is_own(data, s)]
+    if not on:
+        return []
+    used = {i.get("source_ref") for i in data["inputs"] if i.get("use") and i.get("source_ref")}
+    found: list[dict[str, Any]] = []
+    for item in data["inputs"]:
+        if item["kind"] not in ("prop", "background") or item.get("use") or item.get("status") not in (None, "ready"):
+            continue
+        if item.get("source_ref") in used:
+            continue
+        hit = [label for label in on if label in (item.get("suggested_shots") or [])]
+        if hit:
+            found.append({"input_id": item["id"], "kind": item["kind"], "label": item.get("ref_label") or item["title"], "shots": hit})
+    return found
+
+
+def idle_prop_notice(data: dict[str, Any]) -> str:
+    items = idle_props(data)
+    if not items:
+        return ""
+    listed = ", ".join(f"{i['label']}(샷 {'·'.join(i['shots'])})" for i in items)
+    return f"master-keyframe가 이번 샷에 쓰라고 한 레퍼런스가 꺼져 있습니다: {listed}. 화면에 나오면 켜 주세요."
+
+
+def other_shot_lines(data: dict[str, Any], shots: list[dict[str, Any]]) -> list[str]:
+    """작업자가 이번 생성에서 끈 같은 컷의 샷. 콘티 메모와 채택 여부를 참고로 적는다.
+
+    켜진 샷의 콘티만 넘기면, 시나리오의 대사·동작이 어느 샷 몫인지 알 수 없어 다른 샷의 대사를 끌어온다.
+    S87 C02 샷 A만 생성할 때 이미 B·C에서 채택한 대사 두 줄이 A에 들어갔다(2026-12-09).
+    """
+    off = [s for s in data.get("shots") or [] if s.get("use") is False and structure.is_own(data, s)]
+    if not off:
+        return []
+    covered, _ = structure.scene_coverage([data])
+    order = [s["label"] for s in data.get("shots") or []]
+    made = [order.index(s["label"]) for s in shots if s["label"] in order]
+    lines = ["", "## 같은 컷의 다른 샷 (이번 생성에 넣지 않음 · 참고용)"]
+    for shot in off:
+        where = ""
+        if made:
+            where = " · 이번 샷보다 앞" if order.index(shot["label"]) < min(made) else " · 이번 샷보다 뒤" if order.index(shot["label"]) > max(made) else " · 이번 샷 사이"
+        picked = covered.get(structure.origin_of(data, shot))
+        state = f"채택됨({', '.join(picked)})" if picked else "아직 채택 없음"
+        parts = [f"{label}: {shot[key]}" for key, label in CONTI_FIELDS if key in ("shot_size", "directing_point") and shot.get(key)]
+        if shot.get("note"):
+            parts.append(f"작업자 메모: {shot['note']}")
+        head = f"- 샷 {shot['label']}{where} · {state}"
+        lines.append(head + (": " + " / ".join(parts) if parts else ""))
+    lines.append(
+        "- 이 샷들에 배정된 대사와 동작(연출 포인트, 시나리오에서 그 샷 차례의 줄)은 이번 프롬프트에 넣지 않는다."
+        " 시나리오 대사가 이번 샷 콘티에 배정되지 않았고 다른 샷 몫이면 이번 샷은 그 대사 없이 쓴다."
+        " 앞뒤 샷과는 이어지는 상태(자세, 시선, 소품 위치)만 맞춘다."
+    )
+    return lines
+
+
 # 스킬의 분량 규칙(멀티컷 400–900단어)과 연기 시스템의 목표(인물당 150–220단어)는 인물·샷이 많으면 함께 지킬 수 없다.
 # Codex는 전체 상한을 지키느라 연기를 3명 합쳐 132단어로 줄였고(샷 8개, 2026-11-24 S02 C02), Claude Code는 상한을 넘겨
 # 연기를 살렸다(1,586단어). 작업자는 구체적인 연기를 원하므로 연기를 앞에 두고, 줄일 곳과 새 상한을 정해 준다.
@@ -244,15 +382,21 @@ def build_request(
 # 단어 수 상한은 두지 않는다(2026-11-25). 공식 가이드에는 상한이 없고, 상한은 연기·타임라인을 깎는 쪽으로만 작용했다.
 # 스킬이 길이를 줄인 계기(v2v 원본 약 2,700단어)도 길이보다 반복과 강조 되풀이였으므로, 상한 대신 반복을 막는다.
 # 스킬(팀 폴더의 skills/)은 claude.ai 플러그인 스킬과 같게 두려고 여기서 정한다.
+# 인물당 150~220단어 목표와 "3초 넘게 시점이 비지 않게"는 분량을 채우려고 근거 없는 동작(콧김, 한숨, 입술 누르기,
+# 체중 이동, 카메라 팬 등)을 지어내게 했다. 작업자 수정 요청 약 400건 중 가장 많은 유형이 "그 동작 빼줘"였다(2026-12-09 점검).
+# 그래서 목표 길이를 없애고, 자세히 쓰는 대상을 근거 있는 동작의 시점과 방식으로 좁혔다. 상한이 없다는 점은 그대로다.
 LENGTH_RULES = [
     "## 분량 (스킬의 분량 규칙보다 이 절이 우선한다)",
     "- 단어 수 상한은 없다. 스킬의 분량 규칙(싱글컷·멀티컷 단어 수)은 따르지 않는다. 길이를 맞추려고 Acting이나 Timeline을 줄이지 않는다.",
-    "- 화면에 나오는 주요 인물마다 Acting 문단을 연기 시스템의 목표 길이(영어 150~220단어)로 채운다."
-    " 단역·군중·운전자 같은 보조 인물은 2~4문장이면 된다.",
+    "- 목표 길이도 없다. 분량을 채우려고 동작·몸짓·틱·표정 변화·카메라 무브를 지어내지 않는다."
+    " 동작의 근거는 시나리오, 작업자 요청, 앵커(첫 상태), 프리비즈뿐이다(스킬의 animation-acting.md '쓴 것은 다 나온다').",
+    "- Acting 문단은 근거 있는 동작과 대사를 '어떻게' 하는지(목적, 무게, 템포, 얼굴 모양, 말투)를 구체적으로 쓴다."
+    " 단역·군중·운전자 같은 보조 인물은 1~3문장이면 된다.",
     "- 타임라인도 연기만큼 자세히 쓴다. 스킬의 '동작은 대략적으로, 인상적인 2~3개만 자세히'보다 이 줄이 우선한다."
-    " 구간(멀티컷이면 Shot) 안에서 일어나는 일을 'at about 2.5s'처럼 시점과 함께 적어, 3초 넘게 시점이 비는 곳이 없게 한다."
-    " 시점을 적을 것: 동작의 시작·정점·끝, 대사의 시작·끝, 듣는 인물의 반응이 시작되는 때, 시선이 옮겨 가는 때, 카메라 무브의 시작과 끝."
-    " 구간마다 화면의 모든 인물이 그 시간에 무엇을 하는지 쓴다.",
+    " 근거 있는 일마다 'at about 2.5s'처럼 시점을 적는다: 동작의 시작·정점·끝, 대사의 시작·끝, 듣는 인물의 반응이 시작되는 때,"
+    " 시선이 옮겨 가는 때, 카메라 무브의 시작과 끝."
+    " 구간마다 화면의 모든 인물이 그 시간에 무엇을 하는지 쓰되, 일이 없는 인물과 시간은 바탕 움직임(호흡, 시선)으로 쓴다."
+    " 빈 시간을 메우려고 새 동작을 넣지 않는다.",
     "- Timeline에는 무엇을·언제만 쓴다. 그 동작을 어떻게 하는지(무게, 템포, 얼굴 모양)는 Acting에 두고, 같은 동작을 두 번 서술하지 않는다.",
     "- 길어져도 되는 곳은 Acting과 Timeline뿐이다. Look 블록과 카메라·초점 수식어는 짧게 쓴다."
     " 콘티의 초점 항목(심도, 포커스 면, 포커스 전환, 포커스 의도)은 그 샷의 카메라 설명 안에 한 구절로만 녹인다.",

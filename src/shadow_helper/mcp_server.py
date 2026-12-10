@@ -339,7 +339,8 @@ async def fetch_materials(scene: str, cut: int) -> str:
 
 @mcp.tool(structured_output=False)
 async def add_file(scene: str, cut: int, kind: str, path: str, shot: str = "", character_id: str = "") -> str:
-    """작업자 PC의 파일을 컷에 등록한다. kind: anchor | previz | blockout | sheet | background | prop (그 밖에 anchor_upscaled, anchor_clean). path는 절대 경로."""
+    """작업자 PC의 파일을 컷에 등록한다. kind: anchor | previz | blockout | sheet | background | prop | audio (그 밖에 anchor_upscaled, anchor_clean). path는 절대 경로.
+    audio는 대사·음악·효과음 레퍼런스(wav·mp3, 하나에 2~30초, 생성 하나에 10개·합쳐서 30초까지)로, 프롬프트에서 @audio1부터 부른다."""
     body = {"kind": kind, "path": path, "shot": shot or None, "character_id": character_id or None}
     return _dump(_cut_view(await _call("POST", _path(scene, cut, "/paths"), body=body)))
 
@@ -499,7 +500,7 @@ async def wait(scene: str, cut: int, ctx: Context, seconds: int = WAIT_MAX_S) ->
 
 @mcp.tool(structured_output=False)
 async def get_brief(scene: str, cut: int, instruction: str = "", seconds: int | None = None) -> str:
-    """직접 프롬프트를 쓸 때 쓴다. 읽어야 할 스킬 파일 경로(SKILL.md, references)와 이 컷의 작업 요청문(콘티, @image/@video 번호, 파일 경로)을 준다.
+    """직접 프롬프트를 쓸 때 쓴다. 읽어야 할 스킬 파일 경로(SKILL.md, references)와 이 컷의 작업 요청문(콘티, @image/@video/@audio 번호, 파일 경로)을 준다.
     instruction을 주면 최신 초안을 고치는 요청문이 된다. 스킬 파일을 읽고 그 형식대로 쓴 뒤 save_draft로 저장한다.
     seconds를 주지 않으면 길이는 출발값(seconds_fixed=false)이다. 콘티 초를 그대로 믿지 말고 대사·행동에 맞게 정해 save_draft(seconds=…)로 저장한다."""
     return _out(await _call("GET", _path(scene, cut, "/brief"), params={"instruction": instruction, "seconds": seconds}))
@@ -508,7 +509,7 @@ async def get_brief(scene: str, cut: int, instruction: str = "", seconds: int | 
 @mcp.tool(structured_output=False)
 async def save_draft(scene: str, cut: int, prompt_en: str, prompt_ko: str = "", instruction: str = "", seconds: int | None = None, note: str = "", author: str = "") -> str:
     """프롬프트 초안을 새 버전으로 저장한다(처음 쓴 것이든 고친 것이든). instruction에는 사용자가 요청한 수정 내용을, author에는 자신의 이름(claude, chatgpt 등)을 적는다.
-    @image1/@video1 번호는 get_cut의 reference_order와 같아야 한다."""
+    @image1/@video1/@audio1 번호는 get_cut의 reference_order와 같아야 한다."""
     body = {"prompt_en": prompt_en, "prompt_ko": prompt_ko, "instruction": instruction, "seconds": seconds, "note": note, "author": author, "source": "agent"}
     data = await _call("POST", _path(scene, cut, "/drafts"), body=body)
     latest = data["drafts"][-1]
@@ -579,18 +580,35 @@ INSPECT_GUIDE = (
     "볼 것: 구간 첫 프레임이 보낸 앵커와 같은 캐릭터·의상·색·배경·구도인지(앵커 없이 이어 만든 샷은 앞 앵커와 이어지는지, 색·표정이 갑자기 튀지 않는지), "
     "프롬프트와 콘티의 동작·연기·카메라가 나오는지, 얼굴·손·소품이 깨지지 않았는지, 하드컷이 의도한 자리에만 있는지. "
     "세부가 작으면 zoom_at·zoom_region으로 확대해 본다(단순 확대). 끝 프레임까지 보려면 more=true. "
+    "동작이 이어지는지(멈춤처럼 보이는 구간, 떨림, 물방울 자국, 일어서는 자세)는 strip_from·strip_to(·strip_fps, zoom_region)로 연속 프레임을 한 장에 받아 본다. "
     "그다음 review_take(verdict=ok|check|problem, notes=무엇이 어디서 왜, revision=다음 생성 때 고칠 수정 요청 초안)로 남기고 사용자에게 알린다. 다시 생성은 하지 않는다."
 )
 
 
 @mcp.tool(structured_output=False)
 async def inspect_take(
-    scene: str, cut: int, take: str, more: bool = False, refresh: bool = False, zoom_at: float | None = None, zoom_region: list[float] | None = None
+    scene: str,
+    cut: int,
+    take: str,
+    more: bool = False,
+    refresh: bool = False,
+    zoom_at: float | None = None,
+    zoom_region: list[float] | None = None,
+    strip_from: float | None = None,
+    strip_to: float | None = None,
+    strip_fps: float = 4,
 ) -> list:
     """끝난 테이크를 검수한다(크레딧 없음). 앱의 기계 검사 결과(길이·하드컷 수·프레임 튐 의심·검은 화면·멈춤), 프롬프트, 담은 샷의 콘티와 함께
     검수용 이미지를 준다: 구간마다 [보낸 앵커 / 구간 첫 프레임]을 위아래로 붙인 것, 구간 중간 프레임, 튐 의심 자리의 앞뒤 프레임.
     more=true면 구간 끝 프레임과 나머지 튐 의심까지. refresh=true면 다시 검사한다.
-    zoom_at(초)과 zoom_region([x, y, w, h], 화면 비율 0~1)을 주면 그 부분만 확대한 이미지 하나를 준다."""
+    zoom_at(초)과 zoom_region([x, y, w, h], 화면 비율 0~1)을 주면 그 부분만 확대한 이미지 하나를 준다.
+    strip_from·strip_to(초)를 주면 그 구간을 strip_fps(기본 4, 최대 24장)로 뽑아 한 장에 붙인 연속 프레임을 준다(zoom_region을 같이 주면 그 부분만)."""
+    if strip_from is not None or strip_to is not None:
+        start = float(strip_from if strip_from is not None else 0)
+        end = float(strip_to if strip_to is not None else start + 2)
+        body = {"start": start, "end": end, "fps": strip_fps, "region": zoom_region}
+        data = await _call("POST", _path(scene, cut, f"/takes/{take}/strip"), body=body)
+        return [data["caption"], Image(path=data["path"])]
     if zoom_at is not None:
         data = await _call("POST", _path(scene, cut, f"/takes/{take}/zoom"), body={"at": zoom_at, "region": zoom_region or [0, 0, 1, 1]})
         return [data["caption"], Image(path=data["path"])]

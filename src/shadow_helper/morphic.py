@@ -533,6 +533,7 @@ class Morphic:
         idempotency_key: str | None = None,
         with_audio: bool = True,
         model: str = MODEL,
+        audio_asset_ids: list[str] | None = None,
     ) -> dict[str, Any]:
         arguments: dict[str, Any] = {
             "prompt": to_morphic_tags(prompt),
@@ -549,6 +550,8 @@ class Morphic:
             arguments["reference_image_asset_ids"] = image_asset_ids
         if video_asset_ids:
             arguments["reference_video_asset_ids"] = video_asset_ids
+        if audio_asset_ids:
+            arguments["reference_audio_asset_ids"] = audio_asset_ids
         data = await self.call("generate_video", arguments, read_timeout_s=120.0)
         return _started(data)
 

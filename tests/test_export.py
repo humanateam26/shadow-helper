@@ -97,6 +97,34 @@ def test_export_with_nothing_picked_says_what_to_do(service):
     assert [f["name"] for f in service.export_scene("S17", include_unpicked=True)["files"]] == ["S17_C02.mp4"]
 
 
+def test_export_names_a_file_another_program_holds_instead_of_failing_with_500(scene, monkeypatch):
+    folder = Path(scene.export_scene("S17")["folder"])
+    scene.pick("S17", 1, "T1")
+    real_copy = shutil.copy2
+
+    def locked_copy(source, target, *args, **kwargs):
+        # Windows에서 플레이어가 연 파일을 덮어쓰려 할 때와 같은 오류.
+        if Path(target).name == "S17_C01.mp4":
+            raise PermissionError(13, "Permission denied", str(target))
+        return real_copy(source, target, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "copy2", locked_copy)
+    response = TestClient(create_app(scene)).post("/api/scenes/S17/export", json={})
+    assert response.status_code == 409
+    assert "S17_C01.mp4" in response.json()["detail"] and "닫고 다시" in response.json()["detail"]
+
+    # 바꿔 넣기(os.replace)에서 막히면 임시 파일이 아니라 열려 있는 쪽 이름을 댄다.
+    monkeypatch.setattr(shutil, "copy2", real_copy)
+
+    def locked_replace(*_, **__):
+        raise PermissionError(13, "Permission denied", str(folder / "S17_joined.tmp.mp4"), None, str(folder / "S17_joined.mp4"))
+
+    monkeypatch.setattr(scene, "_export_scene", locked_replace)
+    with pytest.raises(ServiceError, match="S17_joined.mp4이") as caught:
+        scene.export_scene("S17", joined=True)
+    assert caught.value.status == 409
+
+
 def test_join_command_fits_every_clip_to_the_first_and_fills_missing_sound():
     clips = [
         {"path": Path("a.mp4"), "width": 1280, "height": 548, "fps": 24, "duration": 4.0, "audio": True},
@@ -122,6 +150,59 @@ def test_joined_file_is_as_long_as_the_cuts_together(scene):
     assert media.info(joined)["duration"] == pytest.approx(parts, abs=0.3)
     # 이어 붙이지 않고 다시 내보내면, 컷 구성이 달라졌을 수 있는 예전 파일을 남기지 않는다.
     assert "S17_joined.mp4" in scene.export_scene("S17")["removed"] and not joined.exists()
+
+
+def make_480p(service, scene: str, cut: int, take: str) -> None:
+    def apply(data):
+        next(t for t in data["takes"] if t["id"] == take)["resolution"] = "480p"
+
+    service.store.mutate(scene, cut, apply)
+
+
+def test_only_480p_parts_of_the_joined_file_get_their_file_name_as_a_caption(scene, monkeypatch):
+    """480p 미리보기 구간은 합본에서 알아보게 좌상단에 파일 이름을 얹는다. 1080p·720p 구간과 개별 클립은 그대로(2026-12-10)."""
+    make_480p(scene, "S17", 1, "T2")
+    seen = {}
+    monkeypatch.setattr(media, "join", lambda parts, dest, captions=None: seen.update(parts=parts, captions=captions) or dest)
+    result = scene.export_scene("S17", joined=True)
+    assert [f["name"] for f in result["files"]] == ["S17_C01.mp4", "S17_C05.mp4"]
+    assert seen["captions"] == ["S17_C01", None]
+
+
+def test_join_command_overlays_the_caption_image_top_left():
+    clips = [
+        {"path": Path("a.mp4"), "width": 992, "height": 432, "fps": 24, "duration": 4.0, "audio": False, "caption_image": Path("c0.png")},
+        {"path": Path("b.mp4"), "width": 992, "height": 432, "fps": 24, "duration": 4.0, "audio": False},
+    ]
+    command = media.join_command("ffmpeg", clips, Path("out.mp4"))
+    assert command[command.index("c0.png") - 1] == "-i"
+    graph = command[command.index("-filter_complex") + 1]
+    assert "[b0][2:v]overlay=14:14:eof_action=repeat" in graph and graph.count("overlay") == 1
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="ffmpeg가 있어야 합본을 만든다")
+def test_the_caption_is_drawn_on_the_480p_part_only(scene):
+    import subprocess
+
+    make_480p(scene, "S17", 1, "T2")
+
+    def corner(path: Path, at: float) -> bytes:
+        """좌상단 캡션 자리의 회색조 픽셀."""
+        return subprocess.run(
+            ["ffmpeg", "-v", "error", "-ss", str(at), "-i", str(path), "-frames:v", "1", "-vf", "crop=iw/8:ih/12:0:0", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+            capture_output=True,
+        ).stdout
+
+    def changed(a: bytes, b: bytes) -> float:
+        """크게 달라진 픽셀의 비율."""
+        return sum(abs(x - y) > 40 for x, y in zip(a, b)) / len(a)
+
+    result = scene.export_scene("S17", joined=True)
+    c01, c05 = (Path(f["path"]) for f in result["files"])
+    joined = Path(result["joined"])
+    assert changed(corner(joined, 1.0), corner(c01, 1.0)) > 0.2, "480p 구간에는 캡션이 있다"
+    assert changed(corner(joined, 5.0), corner(c05, 1.0)) < 0.01, "720p 구간은 그대로"
+    assert c01.read_bytes() == scene.store.resolve("S17", 1, "takes/T2.mp4").read_bytes(), "개별 클립은 원본 그대로"
 
 
 def test_without_ffmpeg_the_cut_files_are_still_exported(scene, monkeypatch):

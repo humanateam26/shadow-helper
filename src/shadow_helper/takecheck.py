@@ -38,7 +38,7 @@ FRAME_WIDTH = 1568  # 에이전트에게 주는 프레임 폭. 이보다 크게 
 PAIR_WIDTH = 1280  # 앵커-프레임을 위아래로 붙일 때 한 장의 폭
 
 # 검사 방법이나 기준을 바꾸면 올린다. 저장된 결과의 버전이 다르면 검수 때 다시 검사한다.
-VERSION = 2  # 2: 나뉜 컷
+VERSION = 3  # 2: 나뉜 컷, 3: 멈춤을 '움직임 거의 없음'으로, 짧은 것도 참고로
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -218,6 +218,42 @@ def zoom(video: Path, at: float, region: tuple[float, float, float, float], dest
     return _write(["-ss", f"{max(at, 0):.3f}", "-i", str(video), "-vf", graph], dest)
 
 
+MAX_STRIP = 24  # 연속 프레임 한 장에 넣는 최대 프레임 수
+
+
+def strip_times(start: float, end: float, fps: float) -> list[float]:
+    """start~end 사이를 fps 간격으로 고른 시각. MAX_STRIP을 넘으면 간격을 넓힌다."""
+    start, end = max(float(start), 0.0), max(float(end), 0.0)
+    if end <= start:
+        return [round(start, 2)]
+    step = 1 / max(float(fps), 0.1)
+    count = int((end - start) / step + 1e-6) + 1
+    if count > MAX_STRIP:
+        step = (end - start) / (MAX_STRIP - 1)
+        count = MAX_STRIP
+    return [round(start + i * step, 2) for i in range(count)]
+
+
+def strip(video: Path, start: float, end: float, fps: float, region: tuple[float, float, float, float] | None, dest: Path, width: int = FRAME_WIDTH) -> tuple[Path | None, list[float], int]:
+    """start~end초를 fps로 뽑아 (region이 있으면 그 부분만 잘라) 한 장에 격자로 붙인다. 왼쪽 위부터 시간 순.
+
+    동작이 이어지는지(멈춤·떨림·물방울 자국처럼 프레임 한두 장으론 모르는 것)를 보는 용도다. 반환: (파일, 시각들, 열 수)
+    """
+    times = strip_times(start, end, fps)
+    cols = min(len(times), 6)
+    rows = -(-len(times) // cols)
+    rate = (len(times) - 1) / (times[-1] - times[0]) if len(times) > 1 and times[-1] > times[0] else 1
+    crop = ""
+    if region:
+        x, y, w, h = (min(max(float(v), 0.0), 1.0) for v in region)
+        w, h = max(w, 0.02), max(h, 0.02)
+        crop = f"crop=iw*{w:.4f}:ih*{h:.4f}:iw*{min(x, 1 - w):.4f}:ih*{min(y, 1 - h):.4f},"
+    graph = f"fps={rate:.4f},trim=end_frame={len(times)},{crop}scale={max(width // cols, 64)}:-2:flags=lanczos,tile={cols}x{rows}"
+    span = times[-1] - times[0] + 0.5
+    made = _write(["-ss", f"{times[0]:.3f}", "-t", f"{span:.3f}", "-i", str(video), "-vf", graph], dest)
+    return made, times, cols
+
+
 # 테이크 검사 --------------------------------------------------------------------
 def plan_segments(covers: list[str], anchors: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """보낸 앵커(샷 순서)마다 한 구간. 앵커 없이 담긴 샷은 앞 구간(맨 앞이면 첫 구간)에 이어 붙은 것으로 본다.
@@ -327,8 +363,13 @@ def check(video: Path, *, covers: list[str], anchors: list[dict[str, Any]], seco
         issues.append("검은 화면 " + ", ".join(f"{a:.1f}~{b:.1f}초" for a, b in blacks))
     freezes = freeze_ranges(video, length)
     frozen = sum(b - a for a, b in freezes)
+    # 화면 전체 기준이라 와이드샷의 작은 인물이 고개만 돌리는 구간도 잡힌다(S87 C08 T6·T7: 0.6~3.2초).
+    # 완전히 멈췄다는 뜻이 아니라 '움직임이 거의 없음'으로 알린다. 확대(zoom)나 연속 프레임(strip)으로 확인한다.
+    still = ", ".join(f"{a:.1f}~{b:.1f}초" for a, b in freezes)
     if frozen > length * FREEZE_SHARE:
-        issues.append(f"멈춘 구간 합계 {frozen:.1f}초 / {length:.1f}초 (고정 숏이면 정상일 수 있음)")
+        issues.append(f"움직임이 거의 없는 구간 합계 {frozen:.1f}초 / {length:.1f}초: {still} (고정 숏이거나 작은 인물만 움직이면 정상일 수 있음)")
+    elif freezes:
+        notes.append(f"움직임이 거의 없는 구간: {still} (작은 인물의 작은 움직임은 잡히지 않음 · 완전 정지인지는 연속 프레임으로 확인)")
 
     # 구간과 앵커 짝짓기: 하드컷 수가 보낸 앵커와 맞으면 순서대로, 아니면 구간마다 가장 닮은 앵커를 순서를 지키며 고른다.
     bounds = [0.0, *cuts, length]

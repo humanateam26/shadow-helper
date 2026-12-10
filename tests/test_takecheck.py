@@ -146,6 +146,37 @@ def test_zoom_crops_and_enlarges(tmp_path):
     assert probe.stdout.strip() == "640,272"
 
 
+def test_strip_times_are_spaced_by_fps_and_capped():
+    assert tc.strip_times(1.0, 2.0, 4) == [1.0, 1.25, 1.5, 1.75, 2.0]
+    many = tc.strip_times(0, 10, 8)
+    assert len(many) == tc.MAX_STRIP and many[0] == 0 and many[-1] == 10
+    assert tc.strip_times(3, 3, 4) == [3.0]
+
+
+@needs_ffmpeg
+def test_strip_tiles_the_frames_in_time_order(tmp_path):
+    video = make_video(tmp_path, "A")
+    made, times, cols = tc.strip(video, 0.0, 1.0, 4, (0, 0, 0.5, 0.5), tmp_path / "s.jpg", width=600)
+    assert times == [0.0, 0.25, 0.5, 0.75, 1.0] and cols == 5
+    probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0", str(made)], capture_output=True, text=True)
+    assert probe.stdout.strip() == "600,52", "5장 한 줄, 한 장 폭 120 (반쪽 320x136 → 120x51, 짝수로 52)"
+
+
+@needs_ffmpeg
+def test_still_stretch_is_a_note_not_a_freeze(tmp_path):
+    """와이드샷의 작은 움직임은 화면 전체로는 멈춘 것처럼 잡힌다(S87 C08 T6). 짧으면 참고로만, '멈춤'이라고 하지 않는다."""
+    folder = tmp_path / "still"
+    folder.mkdir()
+    still = folder / "still.mp4"
+    graph = "[0:v]trim=0:1,setpts=PTS-STARTPTS[a];[1:v]trim=0:1.5,setpts=PTS-STARTPTS[b];[2:v]trim=0:1.5,setpts=PTS-STARTPTS[c];[a][b][c]concat=n=3:v=1:a=0,format=yuv420p[v]"
+    args = ["-f", "lavfi", "-i", SOURCES["A"], "-f", "lavfi", "-i", "color=c=gray:size=640x272:rate=24", "-f", "lavfi", "-i", SOURCES["A"]]
+    subprocess.run(["ffmpeg", "-v", "error", "-y", *args, "-filter_complex", graph, "-map", "[v]", "-c:v", "libx264", "-crf", "18", str(still)], check=True)
+    result = tc.check(still, covers=["A"], anchors=[], seconds=4, length=4.0, out_dir=tmp_path / "out")
+    assert result["freezes"], "회색 1.5초가 잡힌다"
+    assert any(n.startswith("움직임이 거의 없는 구간:") for n in result["notes"])
+    assert not any("멈춘" in i or "움직임이 거의 없는" in i for i in result["issues"])
+
+
 # 서비스·API ----------------------------------------------------------------------
 def add_checked_take(service, tmp_path, shots: str = "AB", anchored: str = "AB") -> str:
     """S12 C01(샷 A·B·C)에 shots 영상과 anchored 샷의 앵커를 보낸 것으로 기록한 테이크를 만든다."""
@@ -219,6 +250,8 @@ def test_api_inspect_zoom_and_review(service, tmp_path):
     assert client.get(f"/files/S12/C01/{image['file']}").status_code == 200
     zoom = client.post(f"/api/cuts/S12/1/takes/{take}/zoom", json={"at": 0.5, "region": [0, 0, 0.5, 0.5]}).json()
     assert Path(zoom["path"]).is_file()
+    strip = client.post(f"/api/cuts/S12/1/takes/{take}/strip", json={"start": 0, "end": 1, "fps": 2}).json()
+    assert Path(strip["path"]).is_file() and strip["times"] == [0.0, 0.5, 1.0] and "연속 프레임 3장" in strip["caption"]
     cut = client.put(f"/api/cuts/S12/1/takes/{take}/review", json={"verdict": "ok", "notes": "앵커와 같음", "by": "claude"}).json()
     assert next(t for t in cut["takes"] if t["id"] == take)["review"]["verdict"] == "ok"
 

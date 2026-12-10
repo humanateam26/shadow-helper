@@ -6,11 +6,14 @@ import json
 import shutil
 import struct
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp"}
 VIDEO_EXT = {".mp4", ".mov", ".webm", ".mkv"}
+# 오디오 레퍼런스. Morphic이 받는 형식(morphic.CONTENT_TYPES)만 둔다.
+AUDIO_EXT = {".wav", ".mp3"}
 
 EXT_FOR_TYPE = {
     "image/png": ".png",
@@ -105,7 +108,8 @@ def info(path: Path) -> dict[str, Any]:
         size = None
     if size:
         meta["width"], meta["height"] = int(size[0]), int(size[1])
-    if suffix in VIDEO_EXT:
+    if suffix in VIDEO_EXT or suffix in AUDIO_EXT:
+        # 오디오 파일은 영상 스트림이 없어 길이(duration)만 나온다.
         meta.update(_ffprobe(path))
     return meta
 
@@ -158,6 +162,7 @@ def join_command(exe: str, clips: list[dict[str, Any]], dest: Path) -> list[str]
     clips: [{path, width, height, fps, duration, audio, start, end}]. 테이크마다 해상도가 다를 수 있어 첫 영상의 크기에
     맞춰 비율을 지키며 채우고(남는 곳은 검정), 소리가 없는 영상에는 같은 길이의 무음을 넣는다.
     start·end(초)를 주면 그 구간만 쓴다(한 테이크에서 일부 샷만 쓸 때).
+    caption_image(PNG 경로)를 주면 그 영상 구간의 좌상단에 얹는다(480p 미리보기 표시).
     """
     first = clips[0]
     width = int(first.get("width") or 1920) // 2 * 2
@@ -169,12 +174,23 @@ def join_command(exe: str, clips: list[dict[str, Any]], dest: Path) -> list[str]
         if clip.get("end") is not None:
             command += ["-ss", f"{float(clip.get('start') or 0):.3f}", "-t", f"{float(clip['end']) - float(clip.get('start') or 0):.3f}"]
         command += ["-i", str(clip["path"])]
+    images = {}
+    for index, clip in enumerate(clips):
+        if clip.get("caption_image"):
+            images[index] = len(clips) + len(images)
+            command += ["-i", str(clip["caption_image"])]
     parts, labels = [], []
     for index, clip in enumerate(clips):
-        parts.append(
+        fit = (
             f"[{index}:v]scale={width}:{height}:force_original_aspect_ratio=decrease,"
-            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},format=yuv420p[v{index}]"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps}"
         )
+        if index in images:
+            margin = max(8, height // 30)
+            parts.append(f"{fit}[b{index}]")
+            parts.append(f"[b{index}][{images[index]}:v]overlay={margin}:{margin}:eof_action=repeat,format=yuv420p[v{index}]")
+        else:
+            parts.append(f"{fit},format=yuv420p[v{index}]")
         labels.append(f"[v{index}]")
         if with_audio:
             if clip.get("audio"):
@@ -191,8 +207,38 @@ def join_command(exe: str, clips: list[dict[str, Any]], dest: Path) -> list[str]
     return command
 
 
-def join(files: list[Path | tuple[Path, float, float]], dest: Path, *, timeout_s: float = 900.0) -> Path:
-    """영상들을 순서대로 이어 dest에 쓴다. (경로, 시작초, 끝초)로 주면 그 구간만 쓴다. ffmpeg가 없거나 실패하면 JoinError."""
+def caption_image(text: str, height: int, dest: Path) -> Path:
+    """영상 좌상단에 얹을 캡션 PNG. 반투명 검은 상자에 흰 글씨, 글자 높이는 영상 높이의 약 5%."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    size = max(14, round(height * 0.05))
+    font = None
+    for name in ("malgunbd.ttf", "malgun.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf"):
+        try:
+            font = ImageFont.truetype(name, size)
+            break
+        except OSError:
+            continue
+    font = font or ImageFont.load_default()
+    left, top, right, bottom = ImageDraw.Draw(Image.new("L", (1, 1))).textbbox((0, 0), text, font=font)
+    pad = max(4, size // 3)
+    image = Image.new("RGBA", (right - left + pad * 2, bottom - top + pad * 2), (0, 0, 0, 170))
+    ImageDraw.Draw(image).text((pad - left, pad - top), text, font=font, fill=(255, 255, 255, 255))
+    image.save(dest)
+    return dest
+
+
+def join(
+    files: list[Path | tuple[Path, float, float]],
+    dest: Path,
+    *,
+    captions: list[str | None] | None = None,
+    timeout_s: float = 900.0,
+) -> Path:
+    """영상들을 순서대로 이어 dest에 쓴다. (경로, 시작초, 끝초)로 주면 그 구간만 쓴다. ffmpeg가 없거나 실패하면 JoinError.
+
+    captions는 files와 같은 순서로, 글자가 있는 구간만 좌상단에 그 글자를 얹는다.
+    """
     exe = shutil.which("ffmpeg")
     if not exe:
         raise JoinError("ffmpeg가 없어 한 파일로 잇지 못했습니다. 컷별 파일은 그대로 내보냈습니다.")
@@ -203,7 +249,12 @@ def join(files: list[Path | tuple[Path, float, float]], dest: Path, *, timeout_s
         path, start, end = (part if isinstance(part, tuple) else (part, None, None))
         clips.append({"path": path, **info(path), "audio": has_audio(path), "start": start, "end": end})
     tmp = dest.with_name(dest.stem + ".part" + dest.suffix)
+    scratch = tempfile.TemporaryDirectory(prefix="shadow-join-")
     try:
+        height = int(clips[0].get("height") or 816) // 2 * 2
+        for index, (clip, text) in enumerate(zip(clips, captions or [])):
+            if text:
+                clip["caption_image"] = caption_image(text, height, Path(scratch.name) / f"caption{index}.png")
         done = subprocess.run(
             join_command(exe, clips, tmp),
             capture_output=True,
@@ -218,6 +269,8 @@ def join(files: list[Path | tuple[Path, float, float]], dest: Path, *, timeout_s
         raise JoinError("한 파일로 잇는 데 너무 오래 걸려 그만두었습니다.") from None
     except OSError as error:
         raise JoinError(f"ffmpeg를 실행하지 못했습니다: {error}") from error
+    finally:
+        scratch.cleanup()
     if done.returncode != 0 or not tmp.exists():
         tmp.unlink(missing_ok=True)
         raise JoinError(f"한 파일로 잇지 못했습니다: {(done.stderr or '').strip()[-300:]}")

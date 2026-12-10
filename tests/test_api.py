@@ -31,6 +31,14 @@ def test_other_sites_cannot_spend_credits_through_the_browser(client):
     assert same.status_code == 409 and "Morphic 프로젝트" in same.json()["detail"]
 
 
+def test_credit_requests_refuse_unknown_fields(client):
+    # draft_mode를 draft로 잘못 보내면 일반 480p로 조용히 만들어졌다(S87). 이제는 거절된다.
+    wrong = client.post("/api/cuts/S17/3/generate", json={"confirmed_credits": 1, "draft": True})
+    assert wrong.status_code == 422 and "draft" in json.dumps(wrong.json()["detail"])
+    assert client.post("/api/cuts/S17/3/generate", json={"confirmed_credits": 1, "draft_mode": True}).status_code == 409
+    assert client.post("/api/cuts/S17/3/takes/T1/finalize", json={"confirmed_credits": 1, "draft": True}).status_code == 422
+
+
 def test_screen_and_files(client):
     page = client.get("/")
     assert page.status_code == 200 and "SHADOW Helper" in page.text
