@@ -176,7 +176,7 @@ Step '앱 패키지' {
 }
 
 Step '보호 마스크 모델' {
-    # 노이즈 제거 보호 마스크용 모델(약 138MB): 감지 모델은 Hugging Face, MobileSAM은 팀 폴더(H:)에서 받는다.
+    # 노이즈 제거 보호 마스크용 모델(약 138MB): 모두 팀 폴더(H:)에서 복사한다. H:를 못 읽으면 감지 모델만 Hugging Face에서 받는다.
     # 못 받아도 앱은 동작하고 run.bat과 앱이 다시 받으므로 실패로 치지 않고 [직접 할 일]로 알린다.
     if (-not $script:uv) { throw 'uv가 없어 건너뜁니다.' }
     Push-Location $repo
@@ -184,7 +184,7 @@ Step '보호 마스크 모델' {
         $out = & $script:uv run python -m shadow_helper.weights 2>&1
         if ($LASTEXITCODE -ne 0) {
             Show-Tail $out 6
-            $todo.Add('노이즈 제거 보호 마스크 모델을 다 받지 못했습니다. 인터넷과 사내 공유 드라이브(H:) 연결을 확인한 뒤 앱을 다시 켜면 받습니다(그 전에는 보호 마스크만 빠집니다).')
+            $todo.Add('노이즈 제거 보호 마스크 모델을 다 받지 못했습니다. 사내 공유 드라이브(H:) 연결을 확인한 뒤 앱을 다시 켜면 받습니다(그 전에는 보호 마스크만 빠집니다).')
             return
         }
     }

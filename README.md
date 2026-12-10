@@ -254,7 +254,7 @@ master-keyframe의 컷과 샷(variation) 구성은 출발점일 뿐입니다. �
 - 앱 화면의 **노이즈 제거** 버튼은 마스크를 만들지 않습니다. 그 이미지에 대화로 만들어 둔 마스크가 있으면 그것을 함께 보내고, 없으면 마스크 없이 돌립니다.
 - 모든 보호 영역은 16px 넓힙니다. 서버가 경계를 섞는 폭이라 그보다 좁으면 다시 그려졌습니다.
 - 마스크 없이 보내려면 `prep`에 `{"protect": false}`. 마스크와 미리보기는 `inputs\protect_<입력>.png`, `_preview.jpg`에 남습니다.
-- 모델(얼굴·눈·글자 감지와 MobileSAM, 약 138MB)은 레포에 두지 않고 설치 스크립트와 `run.bat`이 `%LOCALAPPDATA%\shadow-helper\models`로 받습니다(처음 한 번). 파일마다 크기·해시를 고정했습니다. 감지 모델은 Hugging Face에서 받고, MobileSAM은 팀 폴더의 `models\mobilesam-v1\`에서 복사해 옵니다. ultralytics `mobile_sam.pt`를 FP32 ONNX로 내보낸 것이라 공개된 받을 곳이 없습니다(PyTorch와 모양 겹침 99.4% 이상, INT8은 모양이 틀어져 쓰지 않음).
+- 모델(얼굴·눈·글자 감지와 MobileSAM, 약 138MB)은 레포에 두지 않고 설치 스크립트와 `run.bat`이 `%LOCALAPPDATA%\shadow-helper\models`로 받습니다(처음 한 번). 파일마다 크기·해시를 고정했습니다. 모두 팀 폴더의 `models\`에서 복사해 오므로 인터넷이 막힌 PC도 사내망만 되면 됩니다. 감지 모델(deepghs가 Hugging Face에 올린 공개 ONNX)은 H:를 못 읽을 때만 Hugging Face의 같은 리비전에서 받고, MobileSAM은 팀 폴더의 `models\mobilesam-v1\`에만 있습니다. ultralytics `mobile_sam.pt`를 FP32 ONNX로 내보낸 것이라 공개된 받을 곳이 없습니다(PyTorch와 모양 겹침 99.4% 이상, INT8은 모양이 틀어져 쓰지 않음).
 
 ## 생성 후 검수
 

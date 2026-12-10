@@ -241,7 +241,8 @@ def test_pinned_models_cover_what_protect_uses():
 
     assert set(weights.MODELS) == {"face", "eye", "text", "sam_encoder", "sam_decoder"}
     for url, rel, size, digest in weights.MODELS.values():
-        assert url.startswith(("https://", weights.TEAM)) and size > 1_000_000 and len(digest) == 64 and not rel.startswith("/")
+        assert url.startswith(weights.TEAM) and size > 1_000_000 and len(digest) == 64 and not rel.startswith("/"), "모두 팀 폴더에서 받는다"
+    assert set(weights.FALLBACK) == {"face", "eye", "text"} and all(u.startswith("https://") for u in weights.FALLBACK.values())
 
 
 def test_weights_copy_from_team_folder(monkeypatch, tmp_path):
@@ -283,3 +284,24 @@ async def test_mcp_protect_shows_preview_and_asks_before_denoise(monkeypatch, tm
     assert "묻" in text and "답을 받은 뒤에만" in text
     assert sent[0][1] == "/api/cuts/S12/5/inputs/in2/protect" and sent[0][2]["drop"] == [2]
     assert "답하기 전에는 denoise하지 않는다" in mcp_server.INSTRUCTIONS
+
+
+def test_weights_fall_back_to_public_copy_when_team_folder_is_unreachable(monkeypatch, tmp_path):
+    import hashlib
+
+    from shadow_helper import weights
+
+    _, calls = _fake_models(monkeypatch, tmp_path, b"det-bytes")
+    monkeypatch.setenv("SHADOW_HELPER_TEAM_DIR", str(tmp_path / "no-team"))
+    entry = (f"{weights.TEAM}models/det/model.onnx", "det/model.onnx", 9, hashlib.sha256(b"det-bytes").hexdigest())
+    monkeypatch.setattr(weights, "MODELS", {"face": entry})
+    monkeypatch.setattr(weights, "FALLBACK", {"face": "https://models.test/det.onnx"})
+    assert weights.path("face").read_bytes() == b"det-bytes" and calls == ["https://models.test/det.onnx"], "H:를 못 읽으면 공개 사본에서 받는다"
+
+    team = tmp_path / "team" / "models" / "det"
+    team.mkdir(parents=True)
+    (team / "model.onnx").write_bytes(b"det-bytes")
+    monkeypatch.setenv("SHADOW_HELPER_TEAM_DIR", str(tmp_path / "team"))
+    weights.target("face").unlink()
+    calls.clear()
+    assert weights.path("face").read_bytes() == b"det-bytes" and calls == [], "H:가 있으면 인터넷을 쓰지 않는다"

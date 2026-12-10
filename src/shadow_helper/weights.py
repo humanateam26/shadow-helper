@@ -3,9 +3,11 @@
 모두 레포에 넣지 않고 처음 쓸 때(또는 run.bat·설치 스크립트가 켤 때) 받는다. 파일마다 크기와 SHA-256을 고정해
 작업자마다 같은 모델을 쓰게 하고, 받다 끊긴 파일은 .part로 남겨 쓰지 않는다.
 
-- 얼굴·눈·글자 감지: deepghs가 Hugging Face에 올린 공개 ONNX(리비전 고정).
+모두 팀 폴더(team.py의 TEAM_DIR)의 models/에 두고 복사해 온다. 인터넷이 막힌 PC도 사내망만 되면 받는다.
+- 얼굴·눈·글자 감지: deepghs가 Hugging Face에 올린 공개 ONNX(리비전 고정)를 팀 폴더에 옮겨 둔 것.
+  팀 폴더를 못 읽으면(H: 미연결) Hugging Face의 같은 리비전에서 받는다(FALLBACK).
 - MobileSAM: ultralytics mobile_sam.pt를 FP32 ONNX(인코더·디코더)로 내보낸 것. 공개된 같은 파일이 없어
-  팀 폴더(team.py의 TEAM_DIR)의 models/mobilesam-v1/에 두고 복사해 온다. INT8로 줄인 것은 모양이 틀어져 쓰지 않는다.
+  팀 폴더의 models/mobilesam-v1/에만 있다. INT8로 줄인 것은 모양이 틀어져 쓰지 않는다.
 
 이 모듈은 httpx만 쓴다. run.bat이 켤 때마다 확인하므로 무거운 모듈(cv2·onnxruntime)을 읽지 않는다.
 `python -m shadow_helper.weights`: 없는 모델을 받고, 하나라도 못 받으면 끝 코드 1.
@@ -18,7 +20,7 @@ import os
 import sys
 import threading
 from pathlib import Path
-from typing import Callable, Iterator
+from typing import Any, Callable, Iterator
 
 import httpx
 
@@ -32,19 +34,19 @@ TEAM = "team:"  # 이 접두어로 시작하는 주소는 팀 폴더 안의 경�
 # 이름: (받을 곳, 이 PC에 둘 경로, 크기, SHA-256)
 MODELS: dict[str, tuple[str, str, int, str]] = {
     "face": (
-        _hf("deepghs/anime_face_detection", "784dc4c0bb692351ddcdbe6131a050b17d3025d5", "face_detect_v1.4_s/model.onnx"),
+        f"{TEAM}models/anime_face_detection/784dc4c0bb69/face_detect_v1.4_s/model.onnx",
         "anime_face_detection/784dc4c0bb69/face_detect_v1.4_s/model.onnx",
         44583229,
         "403b5bc93b6ff789b7d183418df4a1364049bac00c24acd927604a7ff6891483",
     ),
     "eye": (
-        _hf("deepghs/anime_eye_detection", "ba69e3ee3b0b23e7c948994e182f06cd46e534f1", "eye_detect_v1.0_s/model.onnx"),
+        f"{TEAM}models/anime_eye_detection/ba69e3ee3b0b/eye_detect_v1.0_s/model.onnx",
         "anime_eye_detection/ba69e3ee3b0b/eye_detect_v1.0_s/model.onnx",
         44583228,
         "7c5f0259103cc407e2a0f0b047a51271246b9525d27920315295a54367c5c583",
     ),
     "text": (
-        _hf("deepghs/paddleocr", "e7bd63d9c674c96bd4fdab435af0efb383919c18", "det/ch_PP-OCRv4_det/model.onnx"),
+        f"{TEAM}models/paddleocr/e7bd63d9c674/det/ch_PP-OCRv4_det/model.onnx",
         "paddleocr/e7bd63d9c674/det/ch_PP-OCRv4_det/model.onnx",
         4745517,
         "30a86f5731181461d08021402766601e4302a9b9b9666be8aff402696339cdff",
@@ -61,6 +63,13 @@ MODELS: dict[str, tuple[str, str, int, str]] = {
         16491973,
         "159ae72c130408090bd0c8412ca6b3e4fe745e868382917bb3d1426de450305b",
     ),
+}
+
+# 팀 폴더를 못 읽을 때 받을 공개 사본(같은 파일이라 크기·해시가 같다).
+FALLBACK: dict[str, str] = {
+    "face": _hf("deepghs/anime_face_detection", "784dc4c0bb692351ddcdbe6131a050b17d3025d5", "face_detect_v1.4_s/model.onnx"),
+    "eye": _hf("deepghs/anime_eye_detection", "ba69e3ee3b0b23e7c948994e182f06cd46e534f1", "eye_detect_v1.0_s/model.onnx"),
+    "text": _hf("deepghs/paddleocr", "e7bd63d9c674c96bd4fdab435af0efb383919c18", "det/ch_PP-OCRv4_det/model.onnx"),
 }
 
 transport: httpx.BaseTransport | None = None  # 테스트에서 바꾼다
@@ -102,24 +111,33 @@ def path(name: str, progress: Callable[[int, int], None] | None = None) -> Path:
             return dest
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = dest.with_name(dest.name + ".part")
-        sha = hashlib.sha256()
-        done = 0
-        try:
-            with tmp.open("wb") as handle:
-                for chunk in _chunks(url):
-                    handle.write(chunk)
-                    sha.update(chunk)
-                    done += len(chunk)
-                    if progress:
-                        progress(done, size)
-        except ModelError:
-            tmp.unlink(missing_ok=True)
-            raise
+        sources = [url] + ([FALLBACK[name]] if name in FALLBACK else [])
+        for index, url in enumerate(sources):
+            try:
+                done, sha = _copy(url, tmp, size, progress)
+                break
+            except ModelError:
+                tmp.unlink(missing_ok=True)
+                if index == len(sources) - 1:
+                    raise
         if done != size or sha.hexdigest() != digest:
             tmp.unlink(missing_ok=True)
             raise ModelError(f"받은 모델이 고정해 둔 파일과 다릅니다(크기·해시): {url}")
         tmp.replace(dest)
         return dest
+
+
+def _copy(url: str, tmp: Path, size: int, progress: Callable[[int, int], None] | None) -> tuple[int, Any]:
+    sha = hashlib.sha256()
+    done = 0
+    with tmp.open("wb") as handle:
+        for chunk in _chunks(url):
+            handle.write(chunk)
+            sha.update(chunk)
+            done += len(chunk)
+            if progress:
+                progress(done, size)
+    return done, sha
 
 
 def _chunks(url: str) -> Iterator[bytes]:
