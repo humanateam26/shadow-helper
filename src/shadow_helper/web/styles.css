@@ -331,7 +331,8 @@ dialog.wide { width: min(1000px, calc(100vw - 32px)); }
 .shotchip.on { background: var(--pick); border-color: var(--pick); color: var(--pick-text); }
 
 /* 씬 이어보기 */
-.reel-player { max-height: 62vh; margin: 0 auto; width: 100%; }
+/* 높이를 max-height로 자르면 21:9 틀만 줄고 영상은 폭 기준 높이로 남아 아래가 잘린다. 폭을 높이 한도에 맞춘다. */
+.reel-player { margin: 0 auto; width: min(100%, calc(62vh * 21 / 9)); }
 .strip { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
 .frame { display: flex; flex-direction: column; padding: 0; text-align: left; border: 1px solid var(--line); border-radius: var(--r-sm); overflow: hidden; background: var(--ground); color: var(--text); cursor: pointer; text-decoration: none; }
 .frame:hover { border-color: var(--line-strong); color: var(--text); }
